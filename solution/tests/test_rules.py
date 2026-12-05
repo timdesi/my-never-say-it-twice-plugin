@@ -3,11 +3,12 @@ import sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "scripts"))
 
 """Step 4 — rule model, load/validate/drop, index rendering."""
+import json
 import os
 import tempfile
 import unittest
 
-from lib import rules
+from lib import rules, storage
 from lib.rules import NSIT_END, NSIT_START, Rule
 
 
@@ -174,6 +175,97 @@ class TestIndexRender(unittest.TestCase):
         self.assertIn("r_active", index)
         self.assertNotIn("r_stale", index)
         self.assertNotIn("r_done", index)
+
+
+class TestQuarantine(unittest.TestCase):
+    """Finding #6: invalid rules.json entries are preserved verbatim in
+    rules.quarantine.json (with a stderr warning) instead of being silently
+    dropped at load and then wiped by the next save."""
+
+    def _write_rules(self, td, data):
+        mem = os.path.join(td, ".claude", "project-memory")
+        os.makedirs(mem)
+        with open(os.path.join(mem, "rules.json"), "w") as fh:
+            json.dump(data, fh)
+
+    def test_invalid_entries_quarantined_not_silently_deleted(self):
+        with tempfile.TemporaryDirectory() as td:
+            valid = {"id": "r1", "text": "ok one"}
+            bad_status = {"id": "bad", "text": "x", "status": "bogus"}
+            bad_scope = {"id": "bad2", "text": "y", "scope": "floder"}
+            self._write_rules(td, [valid, bad_status, bad_scope])
+            loaded = rules.load_rules(td)
+            self.assertEqual([r.id for r in loaded], ["r1"])
+            q = storage.read_json(rules.quarantine_path(td), default=[])
+            self.assertEqual(q, [bad_status, bad_scope])
+            # The next Stop's save writes only valid rules; quarantine keeps
+            # the raw invalid entries verbatim (recoverable).
+            rules.save_rules(td, loaded)
+            with open(os.path.join(
+                td, ".claude", "project-memory", "rules.json"
+            )) as fh:
+                saved = json.load(fh)
+            self.assertEqual([r["id"] for r in saved], ["r1"])
+            self.assertEqual(
+                storage.read_json(rules.quarantine_path(td), default=[]),
+                [bad_status, bad_scope],
+            )
+
+    def test_load_quarantines_non_list_top_level(self):
+        with tempfile.TemporaryDirectory() as td:
+            self._write_rules(td, {"oops": True})
+            self.assertEqual(rules.load_rules(td), [])
+            self.assertEqual(
+                storage.read_json(rules.quarantine_path(td), default=[]),
+                [{"oops": True}],
+            )
+
+    def test_repeated_load_does_not_stack_quarantine_duplicates(self):
+        # R6.1: read-only load callers (prompt_context/pre_tool) run every
+        # Stop; the dedup guard must stop the same invalid entry stacking.
+        with tempfile.TemporaryDirectory() as td:
+            self._write_rules(td, [{"id": "bad", "text": "x", "status": "bogus"}])
+            rules.load_rules(td)
+            rules.load_rules(td)
+            rules.load_rules(td)
+            self.assertEqual(
+                storage.read_json(rules.quarantine_path(td), default=[]),
+                [{"id": "bad", "text": "x", "status": "bogus"}],
+            )
+
+    def test_unparseable_rules_json_quarantined_not_silently_wiped(self):
+        # Review m3: a whole-file syntax error (stray comma / unbalanced brace)
+        # must not be silently returned as [] and then overwritten by the next
+        # Stop's save — the raw text is preserved in the quarantine side-file.
+        with tempfile.TemporaryDirectory() as td:
+            mem = os.path.join(td, ".claude", "project-memory")
+            os.makedirs(mem)
+            with open(os.path.join(mem, "rules.json"), "w") as fh:
+                fh.write('{"id": "r1", "text": "ok one",]')  # malformed JSON
+            self.assertEqual(rules.load_rules(td), [])
+            q = storage.read_json(rules.quarantine_path(td), default=[])
+            self.assertEqual(len(q), 1)
+            self.assertIn('"ok one"', q[0])
+            # The next Stop's save can no longer wipe what is now preserved.
+            self.assertTrue(os.path.exists(rules.quarantine_path(td)))
+            rules.load_rules(td)  # repeated loads must not stack duplicates
+            self.assertEqual(
+                len(storage.read_json(rules.quarantine_path(td), default=[])), 1
+            )
+
+    def test_null_top_level_rules_json_quarantined(self):
+        # Review m3: the literal JSON `null` is a non-list top-level document —
+        # preserved whole rather than silently dropped.
+        with tempfile.TemporaryDirectory() as td:
+            mem = os.path.join(td, ".claude", "project-memory")
+            os.makedirs(mem)
+            with open(os.path.join(mem, "rules.json"), "w") as fh:
+                fh.write("null")
+            self.assertEqual(rules.load_rules(td), [])
+            self.assertEqual(
+                storage.read_json(rules.quarantine_path(td), default=[]),
+                [None],
+            )
 
 
 class TestRuleSerialization(unittest.TestCase):

@@ -52,6 +52,32 @@ _NEVER_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Finding #4 gates: negated/idiomatic speech must never become a rule and
+# never infer a deny classifier — only genuine imperatives and first-person
+# intent (directives, "from now on always Z") promote and infer.
+_NEVER_MIND_RE = re.compile(r"\bnever\s+mind\b", re.IGNORECASE)
+# First-person-singular counterfactual ("I would never X", "I could not X",
+# "I'd never X"). Contractions glue the modal to the subject with no
+# whitespace, so the `'d`/`'ve` forms attach straight to "i" (finding M1).
+_CONDITIONAL_NEVER_RE = re.compile(
+    r"\bi(?:\s+(?:would|could|must)|\s*'(?:d|ve))\s+(?:never|not)\b",
+    re.IGNORECASE,
+)
+# Any first-person negated/conditional declaration ("I never X", "we will not
+# X", "I don't X", "I'd never X", "We must never X", "we've never X").
+# Broader than _CONDITIONAL_NEVER_RE: it gates the deny classifier (stricter
+# imperative match), while rule-worthiness uses only the idiom + counterfactual
+# so a genuine "we decided to never X" native line stays importable. The modal
+# may be a full word separated by whitespace OR an apostrophe contraction glued
+# to the subject with no space — both are real speech (finding M1).
+_NEGATED_STMT_RE = re.compile(
+    r"\b(?:i|we)"
+    r"(?:(?:\s+(?:would|will|should|could|must|do|does|did)\s+)"
+    r"|\s*'(?:d|ll|ve)\s+|\s+)?"
+    r"(?:never|not|don'?t)\b",
+    re.IGNORECASE,
+)
+
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "but", "to", "of", "for", "in", "on",
     "with", "you", "we", "i", "it", "is", "are", "be", "do", "not", "don't",
@@ -139,6 +165,12 @@ def capture_agent_decisions(root, session_id, prompt_id, last_assistant_message)
 
 def infer_classifier(text):
     """Deterministic forbid_tools/forbid_text inference from rule text."""
+    # Finding #4: a negated/idiomatic statement can never become a deny — "I
+    # would never run npm publish" or "We should never deploy" is a
+    # speaking-style declaration, not an imperative instruction. Only genuine
+    # imperatives ("Never run npm publish") infer a classifier.
+    if _NEVER_MIND_RE.search(text) or _NEGATED_STMT_RE.search(text):
+        return ([], [])
     forbid_tools = []
     forbid_text = []
     if _NEVER_TOOLS_RE.search(text):
@@ -154,6 +186,23 @@ def infer_classifier(text):
 
 def _rule_worthy(row):
     text = row.get("text") or ""
+    # Finding #4: never-mind idioms are not decisions at all — skip before any
+    # classifier/files/keyword branch so they never become rules (an explicit
+    # durable decision is captured separately). Genuine imperatives ("Never run
+    # npm publish"), file-named rules ("never edit dist/out.js…") and
+    # first-person *intent* ("From now on, always run the smoke test") are
+    # untouched.
+    if _NEVER_MIND_RE.search(text):
+        return False
+    # A first-person negated counterfactual ("I would never", "I'd never")
+    # skips rule-worthiness only when it IS the main clause — the sentence
+    # starts with it. "Never edit dist/out.js because I would never hand-edit
+    # it" is a genuine imperative whose trailing justification is not the
+    # counterfactual: the file-named directive must survive, with the deny
+    # classifier dropped separately by infer_classifier's negated-statement
+    # gate (review M1 / m2).
+    if _CONDITIONAL_NEVER_RE.match(text.lstrip()):
+        return False
     tools, cmds = infer_classifier(text)
     if row.get("files"):
         return True
@@ -193,7 +242,10 @@ def candidate_from_decision(root, row):
         target_path = None
         m = _TOOL_TARGET_RE.search(text)
         if m:
-            tp = re.sub(r"^\./", "", m.group(1).replace("\\", "/"))
+            # Same token normalization as capture.extract_files: backslash ->
+            # slash, strip trailing sentence punctuation and a leading "./",
+            # so "never edit dist/out.js." scopes to "dist/out.js" (finding #3).
+            tp = capture.clean_path_token(m.group(1))
             # A parent-relative ("../") target cannot be scoped in-root: treat
             # it like a missing target and drop the classifier (remind-only),
             # never a project-wide or mis-scoped deny (correctness-2-6).
@@ -394,9 +446,15 @@ def dedup_merge(root, working, new_candidates, claude_text, review_count):
     for cand in new_candidates:
         cand_rule = Rule(**cand)
         norm = normalize_text(cand_rule.text)
+        # The identical-text merge is status-aware (review M1): a rule that an
+        # accepted replace disabled must NOT absorb a verbatim re-assertion of
+        # its text — that is the natural recovery act, and swallowing it would
+        # leave the user with neither the old rule nor a proposal to restore
+        # it. Only active rules are merge targets; a re-assertion of a disabled
+        # rule falls through to a fresh append/add proposal.
         identical = [
             r for r in working
-            if normalize_text(r.text) == norm
+            if r.status == "active" and normalize_text(r.text) == norm
         ]
         if identical:
             target = identical[0]
@@ -427,12 +485,25 @@ def dedup_merge(root, working, new_candidates, claude_text, review_count):
         if norm in managed_norms:
             continue  # already accepted into the managed block
 
-        conflict = next(
-            (r for r in working
-             if r.status == "active" and r.scope == "project" and _conflict(r, cand_rule)),
-            None,
-        )
+        conflict = None
+        if cand_rule.kind != "learning":
+            # Learning candidates (from repeated failures) never enter the
+            # conflict branch: they can neither replace nor disable a user
+            # rule (finding #1). They flow to the normal append path below.
+            conflict = next(
+                (r for r in working
+                 if r.status == "active" and r.scope == "project" and _conflict(r, cand_rule)),
+                None,
+            )
         if conflict is not None:
+            # Drafting a replace/replace_line for a conflicted rule does NOT
+            # disable it here (finding #1). There is no Python accept hook —
+            # the memory skill applies the diff and marks the proposal
+            # ``state: "applied"`` — so the superseded rule is only disabled
+            # at the next Stop by reconcile_applied_replacements when that
+            # proposal is actually accepted. A pending/declined/expired
+            # replace leaves both rules active: the candidate is the captured
+            # decision (noise, not data loss) and the user's rule survives.
             if "native" in conflict.source:
                 raw = _raw_line_for(claude_text, conflict)
                 proposals_out.append(
@@ -458,9 +529,6 @@ def dedup_merge(root, working, new_candidates, claude_text, review_count):
                         review_count=review_count,
                     )
                 )
-            # The superseded rule is deactivated so the old and new rules never
-            # both stay live after the replacement (correctness-1-9).
-            conflict.status = "disabled"
             working.append(cand_rule)
             continue
 
@@ -519,10 +587,13 @@ def enforcement_proposals(root, meta, working, review_count):
     }
     out = []
     for r in working:
-        if r.prompt or "native" not in r.source or r.can_enforce():
+        if r.status != "active" or r.prompt or "native" not in r.source or r.can_enforce():
             # Task-scoped rules are remind-only by design (UserPromptSubmit has
             # no deny concept; PreToolUse never considers them): never offer
-            # enforcement for one (correctness-1-4).
+            # enforcement for one (correctness-1-4). Non-active rules (disabled
+            # by an applied replace, or done/stale) are never offered either —
+            # enforcement is a question about an active, enforceable rule
+            # (review m4).
             continue
         if r.id in live_enforce:
             continue
@@ -561,6 +632,35 @@ def _retire_proposals(root, changes, working, review_count):
     return out
 
 
+def reconcile_applied_replacements(root, working):
+    """Disable rules superseded by an accepted replace/replace_line proposal.
+
+    There is no Python accept hook: the memory skill has the model apply the
+    proposal diff to CLAUDE.md and mark it ``state: "applied"`` in
+    proposals.json. The earliest deterministic point the plugin can observe an
+    applied replace is the next Stop, so this runs right after ``load_rules``
+    and flips the rule named by ``replace_id`` — but only for
+    ``replace``/``replace_line`` proposals whose state is ``applied`` — to
+    ``disabled`` (finding #1). Idempotent: an already-disabled or missing rule
+    is a no-op, and a second review over the same applied proposal finds the
+    rule already disabled. ``add``/``remove``/``enforce`` proposals are never
+    touched, so an applied add/enforce cannot disable anything. Mutates
+    ``working`` in place; persistence happens in ``run_review``.
+    """
+    by_id = {r.id: r for r in working}
+    for p in proposals.read_proposals(root):
+        if p.get("kind") not in ("replace", "replace_line"):
+            continue
+        if p.get("state") != "applied":
+            continue
+        rid = p.get("replace_id")
+        if not rid:
+            continue
+        rule = by_id.get(rid)
+        if rule is not None:
+            rule.status = "disabled"
+
+
 def run_review(root, session_id="", prompt_id="", last_assistant_message="",
                now=None, stop_hook_active=False):
     """The Stop side effect; returns ``{"additional_context": str|None}``."""
@@ -593,6 +693,14 @@ def run_review(root, session_id="", prompt_id="", last_assistant_message="",
 
         working = load_rules(root)
 
+        # Accept-path reconciliation (finding #1): a rule superseded by an
+        # applied replace/replace_line proposal is disabled now. pre_ids is
+        # captured BEFORE this (reconcile only flips status, never ids) so
+        # captured_ids in the staleness pass below stays the set of rules
+        # created this Stop.
+        pre_ids = {r.id for r in working}
+        reconcile_applied_replacements(root, working)
+
         # Newly captured native lines (redacted) imported as active project rules.
         for native in import_native_rules(claude_text, working):
             working.append(Rule(**native))
@@ -613,8 +721,16 @@ def run_review(root, session_id="", prompt_id="", last_assistant_message="",
 
         working, proposals_out = dedup_merge(root, working, new_candidates, claude_text, review_count)
 
-        # Staleness: retire done/stale rules and propose their removal.
-        changes = staleness.update_statuses(root, working, now=cutoff)
+        # Staleness: retire done/stale rules and propose their removal. Rules
+        # created this Stop (captured decisions, imported natives, dedup-merged
+        # candidates) get a one-Review grace: they are never assessed for
+        # refs/symbols staleness in the Stop that created them — a "never edit
+        # src/new/x.js" naming a not-yet-created file would otherwise retire in
+        # the same Stop it appeared (finding #2). The full working list is
+        # still handed to update_statuses (it persists exactly that list);
+        # skip_ids only skips the evaluation of this Stop's new rules.
+        captured_ids = {r.id for r in working if r.id not in pre_ids}
+        changes = staleness.update_statuses(root, working, now=cutoff, skip_ids=captured_ids)
         retire_props = _retire_proposals(root, changes, working, review_count)
         proposals_out.extend(retire_props)
         newly_offered_removes = {p.get("replace_id") for p in retire_props}

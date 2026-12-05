@@ -116,6 +116,14 @@ def handle(root, data):
     reminded_ids = []
 
     for rule in active:
+        # Each active rule enforces independently with its OWN violations
+        # counter. While a replace proposal is pending/expired (finding #1),
+        # the superseded rule and its candidate may both be active, so a
+        # command matching both can be denied after up to twice as many
+        # violating calls as before. Bounded and mostly theoretical (the
+        # candidate's forbid_text is a short command tail that seldom matches;
+        # pre_tool short-circuits so a single call never double-denies) — this
+        # is the price of "the old rule survives until the replace is applied".
         if rule.paths:
             scoped = False
             for tok in path_tokens:

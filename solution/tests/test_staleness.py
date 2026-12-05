@@ -224,6 +224,30 @@ class TestUpdateStatuses(unittest.TestCase):
             status, _ = staleness.evaluate_rule(td, r)
             self.assertEqual(status, "stale")
 
+    def test_skip_ids_skips_evaluation_keeps_full_list(self):
+        # Finding #2: the staleness pass must never be handed a filtered rule
+        # subset (its internal save_rules would then persist only that subset
+        # and silently delete the skipped rules). skip_ids skips only the
+        # evaluation of the named rules and keeps the full list in the save.
+        with tempfile.TemporaryDirectory() as td:
+            r_new = rule(id="r_new", text="brand new",
+                         refs=["nope/missing.py"], status="active")
+            r_old = rule(id="r_old", text="pre existing",
+                         refs=["also/missing.py"], status="active")
+            from lib import rules as rules_mod
+
+            rules_mod.save_rules(td, [r_new, r_old])
+            changes = staleness.update_statuses(
+                td, [r_new, r_old], skip_ids={"r_new"}
+            )
+            # The skipped rule is not evaluated (stays active); the other is.
+            self.assertEqual(changes, [("r_old", "stale")])
+            self.assertEqual(r_new.status, "active")
+            self.assertEqual(r_old.status, "stale")
+            # The full list is persisted, never a filtered subset.
+            reloaded = rules_mod.load_rules(td)
+            self.assertEqual([r.id for r in reloaded], ["r_new", "r_old"])
+
 
 if __name__ == "__main__":
     unittest.main()

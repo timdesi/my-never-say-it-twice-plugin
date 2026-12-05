@@ -268,6 +268,79 @@ class TestAppendFailure(unittest.TestCase):
             self.assertEqual(rows[0]["signature"], rows[1]["signature"])
 
 
+class TestExtractFiles(unittest.TestCase):
+    def test_basic_repo_relative_extraction(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "dist"))
+            with open(os.path.join(td, "dist", "out.js"), "w") as fh:
+                fh.write("x")
+            self.assertEqual(
+                capture.extract_files("never edit dist/out.js", td),
+                ["dist/out.js"],
+            )
+
+    def test_trailing_sentence_punctuation_stripped(self):
+        # Finding #3: a sentence-final path must not absorb the punctuation
+        # into the stored token. The '.' absorbs into _FILE_TOKEN_RE; ',', ';'
+        # and ':' are stripped for uniformity. All four yield the clean ref.
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "dist"))
+            with open(os.path.join(td, "dist", "out.js"), "w") as fh:
+                fh.write("x")
+            for suffix in (".", ",", ";", ":"):
+                self.assertEqual(
+                    capture.extract_files("never edit dist/out.js%s" % suffix, td),
+                    ["dist/out.js"],
+                    repr(suffix),
+                )
+            # A ..-containing token is still rejected.
+            self.assertEqual(
+                capture.extract_files("never edit ../secret/x.py", td), []
+            )
+            # extract_files only ever sees regex-extracted path segments: a
+            # bare URL/absolute path is decomposed by the regex itself (its
+            # scheme prefix is not part of any token), so an http/absolute
+            # input never yields a scheme-prefixed or root-absolute token —
+            # the existing behaviour this finding leaves untouched.
+            tokens = capture.extract_files("see http://x/y.js or /etc/passwd", td)
+            self.assertEqual(tokens, ["x/y.js", "etc/passwd"])
+            self.assertFalse(any(t.startswith("/") for t in tokens))
+
+    def test_clean_path_token_is_idempotent(self):
+        for token in (
+            "dist/out.js.",
+            ".\\dist\\out.js,",
+            "./dist/out.js;",
+            "a\\b\\c.js",
+        ):
+            once = capture.clean_path_token(token)
+            twice = capture.clean_path_token(once)
+            self.assertEqual(once, twice, token)
+            self.assertFalse(once.endswith((".,", ";", ":")))
+
+    def test_clean_path_token_strips_only_leading_dot_slash(self):
+        # A parent-relative token survives clean (the ../ guard lives in
+        # extract_files), and an absolute/URL token is untouched by cleaning.
+        self.assertEqual(capture.clean_path_token("../src/x.py"), "../src/x.py")
+        self.assertEqual(capture.clean_path_token("https://x/y.js"), "https://x/y.js")
+
+    def test_clean_path_token_rejects_degenerate_directory_tokens(self):
+        # Review M4: a token that cleans to the bare "/" (or a trailing "/")
+        # would scope a folder rule to the repo root — inert in
+        # rules.match_path (the pattern strips to "" and is skipped), so it
+        # never denies and staleness never retires it: it would live forever in
+        # memory.md. Such tokens are rejected to "" and never stored.
+        for token in ("", "/", ".//", "./", "src/", "a//b/", "\\\\"):
+            self.assertEqual(capture.clean_path_token(token), "", repr(token))
+        # Normal repo-relative tokens are untouched by the rejection.
+        self.assertEqual(capture.clean_path_token("dist/out.js"), "dist/out.js")
+        self.assertEqual(capture.clean_path_token("src/gen.js"), "src/gen.js")
+        # extract_files never stores a bare-slash or trailing-slash token.
+        td = tempfile.mkdtemp()
+        self.assertEqual(capture.extract_files("never edit .//", td), [])
+        self.assertEqual(capture.extract_files("never edit src/", td), [])
+
+
 def _read_decision_file(td):
     p = os.path.join(td, ".claude", "project-memory", "raw", "decisions.jsonl")
     from lib import storage

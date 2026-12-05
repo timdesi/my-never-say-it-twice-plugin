@@ -3,6 +3,7 @@ import sys as _sys
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "scripts"))
 
 """Step 8 — review: capture, distill, dedup, native import, proposal flow."""
+import json
 import os
 import tempfile
 import unittest
@@ -656,6 +657,462 @@ class TestReviewCutoffAndDedup(unittest.TestCase):
             ]
 
         self.assertEqual(len(live_enforces()), 1)
+
+    def test_enforce_proposal_skips_non_active_rule(self):
+        # Review m4: a disabled/done/stale native rule must not be offered an
+        # enforce proposal even while its instruction path keeps a hot counter.
+        td = make_project("- always run the linter before committing\n")
+        run_review(td, session_id="s1")  # imports the native rule
+        rls = rules_mod.load_rules(td)
+        self.assertEqual(len(rls), 1)
+        rls[0].status = "disabled"
+        rules_mod.save_rules(td, rls)
+        storage.update_meta(
+            td, lambda m: m.setdefault("rule_loaded", {}).update({"CLAUDE.md": 3})
+        )
+        run_review(td, session_id="s2")
+        # The disabled rule must never come back as an enforce offer, and no
+        # fresh active twin may be re-imported from the still-present native
+        # line (import_native_rules dedups against the working list).
+        self.assertEqual(rules_mod.load_rules(td)[0].status, "disabled")
+        self.assertEqual(
+            [p for p in proposals_of(td) if p.get("kind") == "enforce"],
+            [],
+        )
+
+
+class TestReplaceDeferral(unittest.TestCase):
+    """Finding #1: a rule that conflicts with a captured decision stays
+    ``active`` while its replace/replace_line proposal is pending or expired;
+    it is marked ``disabled`` only when that proposal's state is ``applied``
+    (observed at the next review). Learning candidates never create a replace
+    proposal and never disable a user rule."""
+
+    def _seed_conflicting_publish(self, td):
+        rules_mod.save_rules(
+            td, [Rule(id="r_old", text="run npm publish to release the package",
+                      status="active", scope="project")]
+        )
+        capture.append_decision(
+            td, text="never run npm publish, use the release script instead",
+            actor="user", session_id="s1",
+        )
+
+    def test_declined_expired_replace_keeps_conflicting_rule_active(self):
+        td = make_project()
+        self._seed_conflicting_publish(td)
+        run_review(td, session_id="s1")
+        replaces = [p for p in proposals_of(td) if p["kind"] == "replace"]
+        self.assertEqual(len(replaces), 1)
+        self.assertEqual(replaces[0]["replace_id"], "r_old")
+        # Drafting the replace proposal must NOT disable the superseded rule.
+        old = [r for r in rules_of(td) if r.id == "r_old"]
+        self.assertEqual(len(old), 1)
+        self.assertEqual(old[0].status, "active")
+
+        # Decline/expire the replace: the conflicting rule stays active through
+        # the next review and still surfaces in memory.md.
+        proposals.mark_proposal(td, replaces[0]["id"], "expired")
+        run_review(td, session_id="s2")
+        old = [r for r in rules_of(td) if r.id == "r_old"]
+        self.assertEqual(len(old), 1)
+        self.assertEqual(old[0].status, "active")
+        self.assertIn("run npm publish to release the package", memory_of(td))
+        self.assertEqual(
+            [p for p in proposals_of(td)
+             if p.get("kind") in ("replace", "replace_line")
+             and p.get("state") == "applied"],
+            [],
+        )
+
+    def test_applied_replace_disables_superseded_rule_at_next_review(self):
+        td = make_project()
+        self._seed_conflicting_publish(td)
+        run_review(td, session_id="s1")
+        replaces = [p for p in proposals_of(td) if p["kind"] == "replace"]
+        self.assertEqual(len(replaces), 1)
+        pid = replaces[0]["id"]
+        # Drafting the replace must not disable the superseded rule yet.
+        old_draft = [r for r in rules_of(td) if r.id == "r_old"]
+        self.assertEqual(old_draft[0].status, "active")
+
+        # The user accepts: the memory skill marks the proposal applied (there
+        # is no Python accept hook), then the next Stop reviews again.
+        proposals.mark_proposal(td, pid, "applied")
+        run_review(td, session_id="s2")
+        old = [r for r in rules_of(td) if r.id == "r_old"]
+        self.assertEqual(len(old), 1)
+        self.assertEqual(old[0].status, "disabled")
+        self.assertNotIn("run npm publish to release the package", memory_of(td))
+        replacer = [
+            r for r in rules_of(td)
+            if r.text == "never run npm publish, use the release script instead"
+        ]
+        self.assertEqual(len(replacer), 1)
+        self.assertEqual(replacer[0].status, "active")
+        self.assertIn(replacer[0].text, memory_of(td))
+
+        # Idempotent: the next review keeps the disabled state stable.
+        run_review(td, session_id="s3")
+        old = [r for r in rules_of(td) if r.id == "r_old"]
+        self.assertEqual(old[0].status, "disabled")
+
+    def test_learning_candidate_never_disables_user_rule(self):
+        td = make_project()
+        # An active user project rule whose topic overlaps the failure-derived
+        # learning text (both carry "failed"/"command"/"check" — the backtick
+        # source of the learning sentence must not defeat _topics_conflict).
+        rules_mod.save_rules(
+            td, [Rule(id="r_old",
+                      text="check the failed command log before retrying",
+                      status="active", scope="project")]
+        )
+        # Two identical failures -> a kind="learning" candidate.
+        for _ in range(2):
+            capture.append_failure(
+                td, tool_name="Bash", command="npm publish",
+                error="Auth failed: 401", session_id="s1",
+            )
+        run_review(td, session_id="s1")
+        old = [r for r in rules_of(td) if r.id == "r_old"]
+        self.assertEqual(len(old), 1)
+        self.assertEqual(old[0].status, "active")
+        self.assertEqual(
+            [p for p in proposals_of(td)
+             if p.get("kind") in ("replace", "replace_line")],
+            [],
+        )
+        learning = [r for r in rules_of(td) if r.kind == "learning"]
+        self.assertEqual(len(learning), 1)
+
+    def test_reassertion_of_disabled_rule_after_applied_replace_is_not_swallowed(self):
+        # Review M1: after an applied replace disables the superseded rule, a
+        # verbatim re-assertion of that rule's text — the natural recovery act
+        # — must fall through to a fresh active rule + add proposal. The
+        # disabled rule must NOT absorb the identical text in dedup_merge's
+        # identical branch (which is filtered to active rules only), or the
+        # user gets neither the restored rule nor any proposal for it.
+        td = make_project()
+        rules_mod.save_rules(
+            td, [Rule(id="r_old",
+                      text="src/gen.js is generated, never edit it",
+                      status="active", scope="project")]
+        )
+        # The file the replacer names must exist so the folder-scoped replacer
+        # is not retired by refs staleness during this test.
+        os.makedirs(os.path.join(td, "src"), exist_ok=True)
+        with open(os.path.join(td, "src", "gen.js"), "w") as fh:
+            fh.write("// generated\n")
+        # A conflicting decision carrying a file target -> a folder-scoped
+        # candidate that replaces r_old (which stays active until accepted).
+        capture.append_decision(
+            td, text="never edit src/gen.js by hand, run the generator instead",
+            actor="user", files=["src/gen.js"], session_id="s1",
+        )
+        run_review(td, session_id="s1")
+        replaces = [p for p in proposals_of(td) if p["kind"] == "replace"]
+        self.assertEqual(len(replaces), 1)
+        self.assertEqual(replaces[0]["replace_id"], "r_old")
+        old = [r for r in rules_of(td) if r.id == "r_old"]
+        self.assertEqual(old[0].status, "active")
+
+        # The user accepts the replace -> r_old is disabled at the next Stop.
+        proposals.mark_proposal(td, replaces[0]["id"], "applied")
+        run_review(td, session_id="s2")
+        old = [r for r in rules_of(td) if r.id == "r_old"]
+        self.assertEqual(old[0].status, "disabled")
+
+        # The user re-asserts the old rule's exact text.
+        capture.append_decision(
+            td, text="src/gen.js is generated, never edit it",
+            actor="user", session_id="s3",
+        )
+        run_review(td, session_id="s3")
+
+        refreshed = [
+            r for r in rules_of(td)
+            if r.text == "src/gen.js is generated, never edit it"
+            and r.status == "active"
+        ]
+        # A fresh active rule exists for the re-asserted text: it is neither
+        # swallowed by the disabled rule nor merged onto it.
+        self.assertEqual(len(refreshed), 1)
+        self.assertNotEqual(refreshed[0].id, "r_old")
+        old = [r for r in rules_of(td) if r.id == "r_old"]
+        self.assertEqual(old[0].status, "disabled")
+        # The recovery is surfaced to the user as an add proposal.
+        adds = [p for p in proposals_of(td)
+                if p["kind"] == "add" and p["state"] in ("pending", "shown")]
+        self.assertTrue(
+            any("src/gen.js is generated, never edit it" in p.get("content", "")
+                for p in adds),
+            "re-assertion of a disabled rule must be surfaced as an add proposal",
+        )
+
+
+class TestFolderRuleGrace(unittest.TestCase):
+    """Finding #2: a just-captured folder rule is never assessed for
+    refs/symbols staleness in the Stop that created it; that evaluation starts
+    from the next Stop (a "never edit src/new/x.js" for a not-yet-created file
+    must not retire in the same Stop it appeared)."""
+
+    def _capture_new_folder_rule(self, td):
+        capture.append_decision(
+            td,
+            actor="user",
+            text="never edit src/new/x.js until the api exists",
+            files=["src/new/x.js"],
+            session_id="s1",
+        )
+
+    def test_just_captured_folder_rule_stays_active_at_creation(self):
+        td = make_project()
+        self._capture_new_folder_rule(td)
+        run_review(td, session_id="s1")
+        folder = [r for r in rules_of(td) if r.scope == "folder"]
+        self.assertEqual(len(folder), 1)
+        r = folder[0]
+        self.assertEqual(r.paths, ["src/new/x.js"])
+        self.assertEqual(r.refs, ["src/new/x.js"])
+        self.assertEqual(r.status, "active")
+        self.assertIn(r.id, memory_of(td))
+        # No remove proposal is offered for a rule that just appeared.
+        self.assertEqual([p for p in proposals_of(td) if p["kind"] == "remove"], [])
+
+    def test_ref_staleness_begins_at_next_review(self):
+        td = make_project()
+        self._capture_new_folder_rule(td)
+        run_review(td, session_id="s1")
+        folder = [r for r in rules_of(td) if r.scope == "folder"]
+        self.assertEqual(folder[0].status, "active")
+        # The file still does not exist: from the NEXT Stop the ref is
+        # evaluated normally -> stale + a remove proposal.
+        run_review(td, session_id="s2")
+        folder = [r for r in rules_of(td) if r.scope == "folder"]
+        self.assertEqual(folder[0].status, "stale")
+        removes = [p for p in proposals_of(td) if p["kind"] == "remove"]
+        self.assertTrue(
+            any("src/new/x.js" in p.get("target_line", "") for p in removes)
+        )
+        self.assertNotIn(folder[0].id, memory_of(td))
+
+    def test_sentence_final_path_captures_clean_ref(self):
+        # Finding #3 end-to-end: a sentence-final "dist/out.js." captures a
+        # clean folder rule whose path/ref is "dist/out.js" and which matches
+        # the real repo-relative path.
+        td = make_project()
+        os.makedirs(os.path.join(td, "dist"))
+        with open(os.path.join(td, "dist", "out.js"), "w") as fh:
+            fh.write("x\n")
+        files = capture.extract_files("never edit dist/out.js.", td)
+        self.assertEqual(files, ["dist/out.js"])
+        capture.append_decision(
+            td,
+            actor="user",
+            text="never edit dist/out.js until the api exists",
+            files=files,
+            session_id="s1",
+        )
+        run_review(td, session_id="s1")
+        folder = [r for r in rules_of(td) if r.scope == "folder"]
+        self.assertEqual(len(folder), 1)
+        r = folder[0]
+        self.assertEqual(r.paths, ["dist/out.js"])
+        self.assertEqual(r.refs, ["dist/out.js"])
+        self.assertEqual(r.status, "active")
+        self.assertTrue(
+            rules_mod.match_path(td, r, os.path.join(td, "dist", "out.js"))
+        )
+
+    def test_bare_slash_target_never_scopes_folder_rule_to_root(self):
+        # Review M4: "never edit .//" — whose tool-target token cleans to the
+        # bare "/" — must NOT produce a folder rule with paths=["/"] (inert in
+        # rules.match_path: the pattern strips to "" and is skipped, so the
+        # rule would never deny and staleness would never retire it, leaving a
+        # permanent dead entry in memory.md). It degrades to a project
+        # remind-only rule instead.
+        td = make_project()
+        capture.append_decision(
+            td, text="never edit .// because it is generated",
+            actor="user", session_id="s1",
+        )
+        run_review(td, session_id="s1")
+        rls = rules_of(td)
+        self.assertFalse(any(r.scope == "folder" for r in rls))
+        self.assertFalse(any(p == "/" or p.endswith("/") for r in rls for p in r.paths))
+        # The decision still became a (remind-only) project rule.
+        mention = [r for r in rls if "generated" in r.text]
+        self.assertEqual(len(mention), 1)
+        self.assertEqual(mention[0].scope, "project")
+        self.assertEqual(mention[0].paths, [])
+
+
+class TestRuleWorthyIntent(unittest.TestCase):
+    """Finding #4: negated/idiomatic speech never becomes a rule and never
+    infers a deny classifier; genuine imperatives and first-person intent
+    still promote and still infer."""
+
+    def test_never_mind_speech_yields_no_add_proposal(self):
+        td = make_project()
+        capture.append_decision(
+            td, actor="user", text="never mind, let me check the api",
+            candidate=False,
+        )
+        run_review(td, session_id="s1")
+        self.assertEqual([r for r in rules_of(td) if "api" in r.text], [])
+        self.assertEqual(
+            [p for p in proposals_of(td)
+             if p["kind"] == "add" and "api" in p.get("content", "")],
+            [],
+        )
+
+    def test_negated_first_person_statement_infers_no_deny(self):
+        # Unit: the classifier gate returns no deny for a first-person
+        # negated/conditional statement.
+        self.assertEqual(
+            review_mod.infer_classifier("I would never run npm publish"),
+            ([], []),
+        )
+        # End-to-end: the same statement never becomes a rule at all.
+        td = make_project()
+        capture.append_decision(
+            td, actor="user", text="I would never run npm publish", candidate=False,
+        )
+        run_review(td, session_id="s1")
+        self.assertEqual([r for r in rules_of(td)], [])
+        self.assertEqual(
+            [p for p in proposals_of(td) if p.get("forbid_text") or p.get("forbid_tools")],
+            [],
+        )
+
+    def test_imperative_never_command_still_infers_forbid_text(self):
+        # A genuine imperative keeps inferring a command deny.
+        self.assertEqual(
+            review_mod.infer_classifier("Never run npm publish"),
+            ([], ["npm publish"]),
+        )
+        # A negated first-person "we" statement must not become a deny.
+        self.assertEqual(
+            review_mod.infer_classifier("We should never deploy on Fridays"),
+            ([], []),
+        )
+        # First-person intent/directive still promotes.
+        self.assertTrue(
+            review_mod._rule_worthy({
+                "text": "From now on always run the smoke test",
+                "actor": "user", "files": [], "candidate": False,
+            })
+        )
+
+    def test_contracted_and_must_first_person_negation_infers_no_deny(self):
+        # Finding M1: real contractions glue the modal to the subject with no
+        # whitespace ("I'd", "We'd", "I'll", "We've") and `must` is a modal —
+        # the deny gate must catch all of them so ordinary first-person
+        # negated speech can never become an auto-enforced deny.
+        for phrase in (
+            "I'd never run npm publish",
+            "We'd never run npm publish",
+            "I'll never run npm publish",
+            "We've never run npm publish",
+            "We must never run npm publish",
+            "I must never run npm publish",
+        ):
+            self.assertEqual(review_mod.infer_classifier(phrase), ([], []))
+        # End-to-end: the finding's exact example never becomes a rule and no
+        # deny classifier surfaces anywhere.
+        td = make_project()
+        capture.append_decision(
+            td, actor="user", text="I'd never run npm publish", candidate=False,
+        )
+        run_review(td, session_id="s1")
+        self.assertEqual([r for r in rules_of(td)], [])
+        self.assertEqual(
+            [p for p in proposals_of(td)
+             if p.get("forbid_text") or p.get("forbid_tools")],
+            [],
+        )
+
+    def test_file_named_directive_with_first_person_aside_keeps_rule(self):
+        # Review m2: "Never edit dist/out.js because I would never hand-edit
+        # it" is a genuine imperative appended with a first-person reason — the
+        # file-named directive must survive (the counterfactual is not the main
+        # clause); only the deny classifier is dropped.
+        td = make_project()
+        full = os.path.join(td, "dist", "out.js")
+        os.makedirs(os.path.dirname(full))
+        with open(full, "w") as fh:
+            fh.write("x\n")
+        capture.append_decision(
+            td,
+            actor="user",
+            text="Never edit dist/out.js because I would never hand-edit it",
+            files=["dist/out.js"],
+            session_id="s1",
+        )
+        run_review(td, session_id="s1")
+        folder = [r for r in rules_of(td) if r.scope == "folder"]
+        self.assertEqual(len(folder), 1)
+        r = folder[0]
+        self.assertEqual(r.paths, ["dist/out.js"])
+        # The negated aside may not smuggle in a deny classifier.
+        self.assertEqual(r.forbid_tools, [])
+        self.assertEqual(r.forbid_text, [])
+        self.assertTrue(
+            rules_mod.match_path(td, r, os.path.join(td, "dist", "out.js"))
+        )
+
+
+class TestStoredPathIntegrity(unittest.TestCase):
+    """Finding #5: a repo-relative path token is never stored as "[redacted]"
+    merely because a segment matches a base64/hex run shape — the folder
+    scope must survive storage and stay matchable."""
+
+    def test_long_path_folder_rule_survives_storage_and_matches(self):
+        td = make_project()
+        long_path = "src/components/SomeVeryLongDirectoryNameXyz/file.js"
+        full = os.path.join(td, *long_path.split("/"))
+        os.makedirs(os.path.dirname(full))
+        with open(full, "w") as fh:
+            fh.write("x\n")
+        capture.append_decision(
+            td,
+            actor="user",
+            text="never edit %s because it is generated" % long_path,
+            files=[long_path],
+            session_id="s1",
+        )
+        run_review(td, session_id="s1")
+        folder = [r for r in rules_of(td) if long_path in (r.paths or [])]
+        self.assertEqual(len(folder), 1)
+        r = folder[0]
+        self.assertEqual(r.paths, [long_path])
+        self.assertEqual(r.refs, [long_path])
+        self.assertEqual(r.status, "active")
+        self.assertTrue(rules_mod.match_path(td, r, full))
+
+
+class TestQuarantine(unittest.TestCase):
+    """Finding #6 end-to-end: a hand-edited typo in rules.json is preserved
+    verbatim in rules.quarantine.json through the next Stop — never silently
+    deleted."""
+
+    def test_invalid_hand_edit_survives_next_stop_quarantined(self):
+        td = make_project()
+        mem = os.path.join(td, ".claude", "project-memory")
+        os.makedirs(mem)
+        valid = {"id": "r_ok", "text": "run the linter"}
+        invalid = {"id": "r_bad", "text": "typo line", "status": "bogus"}
+        with open(os.path.join(mem, "rules.json"), "w") as fh:
+            json.dump([valid, invalid], fh)
+        run_review(td, session_id="s1")
+        with open(os.path.join(mem, "rules.json")) as fh:
+            saved = json.load(fh)
+        self.assertEqual([r["id"] for r in saved], ["r_ok"])
+        q = storage.read_json(
+            os.path.join(mem, "rules.quarantine.json"), default=[]
+        )
+        self.assertTrue(any(x.get("id") == "r_bad" for x in q))
+        self.assertEqual([r.id for r in rules_mod.load_rules(td)], ["r_ok"])
 
 
 if __name__ == "__main__":

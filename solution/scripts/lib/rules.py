@@ -5,10 +5,13 @@ module loads/validates rules, decides which surfaces a rule is allowed on
 (``is_active_without_until``), matches folder paths and task keywords, and
 renders the curated ``memory.md`` index under its hard caps.
 """
+import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 
+from .paths import memory_dir
 from .redact import redact
 
 
@@ -130,18 +133,92 @@ def is_valid_rule(data):
     )
 
 
-def load_rules(root):
-    """Load and schema-validate rules.json; silently drop invalid entries."""
-    from .storage import read_json  # delayed to keep this module import-light
+def quarantine_path(root):
+    """Path of the side-file invalid rules.json entries are preserved in."""
+    return os.path.join(memory_dir(root), "rules.quarantine.json")
 
-    raw = read_json(os.path.join(root, ".claude", "project-memory", "rules.json"), default=[])
-    if not isinstance(raw, list):
+
+def _quarantine(root, entries):
+    """Preserve invalid rules.json entries verbatim in the quarantine side-file.
+
+    Appends each entry whose ``json.dumps(..., sort_keys=True)`` form is not
+    already present (dedup: the read-only ``load_rules`` callers prompt_context
+    and pre_tool run every Stop, so the same invalid entry must not stack),
+    then atomically writes the file. Emits one warning to **stderr only** —
+    never stdout, which hooks use for their JSON response. Returns the number
+    of entries newly preserved.
+    """
+    from .storage import read_json, write_json_atomic
+
+    path = quarantine_path(root)
+    items = read_json(path, default=[])
+    if not isinstance(items, list):
+        items = []
+    present = {json.dumps(item, sort_keys=True) for item in items}
+    added = 0
+    for entry in entries:
+        key = json.dumps(entry, sort_keys=True)
+        if key not in present:
+            items.append(entry)
+            present.add(key)
+            added += 1
+    if added:
+        write_json_atomic(path, items)
+        noun = "entry" if added == 1 else "entries"
+        print(
+            "never-say-it-twice: preserved %d invalid rules.json %s to %s; "
+            "fix or remove them" % (added, noun, path),
+            file=sys.stderr,
+        )
+    return added
+
+
+def load_rules(root):
+    """Load and schema-validate rules.json; quarantine (never silently drop)
+    invalid or unparseable content while returning only valid rules (finding
+    #6, review m3).
+
+    rules.json is hand-editable, so a typo'd entry (bad ``status``/``scope``)
+    or a whole-file syntax error (stray comma / unbalanced brace) used to be
+    silently deleted on the next Stop's save. Now invalid raw entries are
+    copied verbatim to ``rules.quarantine.json`` with a stderr warning —
+    recoverable and fixable by hand — before ``save_rules`` writes the valid
+    subset. An unparseable whole file is preserved as its raw text; a non-list
+    top-level document (object, or the literal ``null``) is quarantined whole.
+    """
+    path = os.path.join(root, ".claude", "project-memory", "rules.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw_text = fh.read()
+    except (FileNotFoundError, OSError):
+        return []
+    if not raw_text.strip():
+        return []
+    try:
+        raw = json.loads(raw_text)
+    except ValueError:
+        # Unparseable whole-file JSON: the next Stop's save_rules would
+        # overwrite every hand-edited rule with []. Preserve the raw text
+        # verbatim in the quarantine side-file and warn instead of silently
+        # deleting it (review m3).
+        _quarantine(root, [raw_text])
+        return []
+    if raw is None or not isinstance(raw, list):
+        # A non-list top-level document — an object, or the literal null — is
+        # quarantined whole (finding #6 / review m3).
+        _quarantine(root, [raw])
+        return []
+    if not raw:
         return []
     rules = []
+    invalid = []
     for entry in raw:
-        if not is_valid_rule(entry):
-            continue
-        rules.append(Rule.from_dict(entry))
+        if is_valid_rule(entry):
+            rules.append(Rule.from_dict(entry))
+        else:
+            invalid.append(entry)
+    if invalid:
+        _quarantine(root, invalid)
     return rules
 
 

@@ -136,17 +136,41 @@ def failure_signature(tool, command, error):
     return digest.hexdigest()[:16]
 
 
+def clean_path_token(token):
+    """Normalize one path token for storage: backslash -> slash, strip trailing
+    sentence punctuation and a leading ``./``.
+
+    Idempotent (each step is stable under repetition) so applying it anywhere
+    later cannot double-mangle a stored token. Trailing ``. , ; :`` are
+    sentence punctuation — a sentence-final ``"dist/out.js."`` must be stored
+    as ``"dist/out.js"``, or the trailing dot never matches ``rules.match_path``
+    and reads as a missing ref to staleness (finding #3). A real file that
+    genuinely ends in one of these is vanishingly rare; the sentence-punctuation
+    case dominates. Does NOT touch ``..`` / ``../`` (the ``extract_files`` and
+    ``_TOOL_TARGET_RE`` guards keep rejecting those) and never widens a trust
+    boundary.
+
+    A cleaned token that is empty, the bare ``"/"``, or ends in ``/`` is
+    rejected to ``""`` (review M4): ``"/"`` is inert in ``rules.match_path``
+    (the pattern strips to ``""`` and is skipped) so it would live forever as a
+    folder ``paths=["/"]`` rule that never denies and is never retired by
+    staleness; a trailing-``/`` token is the same degenerate directory shape.
+    """
+    token = str(token).replace("\\", "/")
+    token = token.rstrip(".,;:")
+    token = re.sub(r"^\./", "", token)
+    if not token or token == "/" or token.endswith("/"):
+        return ""
+    return token
+
+
 def extract_files(text, root):
     """Repo-relative path-like tokens mentioned in ``text`` (bounded)."""
     out = []
     for token in _FILE_TOKEN_RE.findall(text or ""):
-        token = token.replace("\\", "/")
+        token = clean_path_token(token)
         if token.startswith(("http://", "https://", "//")):
             continue
-        # Strip only a leading "./" (never ".."): a parent-relative token must
-        # survive so the guard below rejects it instead of being remapped to a
-        # repo-root path (correctness-2-6 same shape as rules.py/pre_tool).
-        token = re.sub(r"^\./", "", token)
         if not token or ".." in token.split("/") or token.startswith("../"):
             continue
         try:

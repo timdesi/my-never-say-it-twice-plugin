@@ -150,16 +150,24 @@ def evaluate_rule(root, rule, now=None):
     return ("ok", "")
 
 
-def update_statuses(root, rules, now=None):
+def update_statuses(root, rules, now=None, *, skip_ids=None):
     """Apply staleness to active rules and persist; return ``[(id, status)]``.
 
     Called at ``Stop`` (Step 8). Returns the list of rules whose status
     changed, so callers can offer replacement/removal proposals.
+
+    ``skip_ids`` (a set of rule ids) skips staleness evaluation for those
+    rules — the one-Review grace for rules created in the same Stop (finding
+    #2) — but NEVER removes them from ``rules``: this function persists the
+    exact list it is given (its internal ``save_rules`` would silently delete
+    a filtered-out rule). Pass the full list and the ids to skip.
     """
     from .rules import save_rules
 
     changed = []
     for rule in rules:
+        if skip_ids and rule.id in skip_ids:
+            continue
         if rule.status != "active":
             continue
         status, _reason = evaluate_rule(root, rule, now=now)

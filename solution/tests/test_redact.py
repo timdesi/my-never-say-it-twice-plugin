@@ -192,5 +192,42 @@ class TestRedact(unittest.TestCase):
         self.assertEqual(redact(None), "")
 
 
+class TestPathRedaction(unittest.TestCase):
+    """Finding #5: repo-relative path tokens are path-redacted WITHOUT the
+    base64/hex run patterns so legitimate long directory segments survive;
+    context-anchored secret-shape and personal-path scrubbing inside them is
+    preserved, and in-prose redact() keeps scrubbing bare runs."""
+
+    def test_long_plain_repo_relative_path_survives(self):
+        # A 28+ char alnum directory segment is a base64 RUN shape to the
+        # in-prose _B64_RE, but a legitimate directory segment inside a
+        # repo-relative path token: the path-aware redactor must keep it.
+        long_dir = "SomeVeryLongDirectoryNameXyz"
+        self.assertEqual(
+            redact_file_path("src/components/%s/file.js" % long_dir),
+            "src/components/%s/file.js" % long_dir,
+        )
+        # A hex-looking segment (40 hex chars) must survive as a path segment,
+        # though redact() scrubs the same run in prose.
+        hexish = "0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(
+            redact_file_path("src/generated/%s/lib.js" % hexish),
+            "src/generated/%s/lib.js" % hexish,
+        )
+
+    def test_personal_path_and_secret_shapes_still_redacted_in_path(self):
+        personal = "/".join(("/home", "charlie", "x.py"))
+        # A personal absolute path — and its leading-separator-stripped form —
+        # is a boundary to scrub, not a repo-relative path to preserve.
+        self.assertEqual(redact_file_path(personal.lstrip("/")), "[redacted]")
+        self.assertEqual(redact_file_path(personal), "[redacted]")
+        # A context-anchored secret shape inside a path is still scrubbed even
+        # with the run patterns off (finding #5's trade-off).
+        token = s("sk-", "n" * 30)
+        self.assertEqual(
+            redact_file_path("src/keys/%s/x.py" % token), "[redacted]"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -101,8 +101,10 @@ def _env_sub(match):
     return match.group(1) + "=[redacted]"
 
 
-def redact(text):
-    """Scrub secret-shaped segments and personal paths from ``text``."""
+def _scrub(text, *, apply_run_patterns=True):
+    """Redaction chain; ``apply_run_patterns=False`` skips the bare base64/hex
+    run patterns (used by :func:`redact_file_path` so repo-relative path tokens
+    survive; every context-anchored matcher still applies)."""
     if text is None:
         return ""
     text = str(text)
@@ -114,8 +116,9 @@ def redact(text):
     text = _SK_RE.sub(_sk_sub, text)
     text = _KEYVAL_RE.sub(_kv_sub, text)
     text = _KEYVAL_LABEL_RE.sub(_kv_sub, text)
-    text = _HEX_RE.sub("[redacted]", text)
-    text = _B64_RE.sub("[redacted]", text)
+    if apply_run_patterns:
+        text = _HEX_RE.sub("[redacted]", text)
+        text = _B64_RE.sub("[redacted]", text)
     text = _HOME_PATH_RE.sub("[redacted]", text)
     text = _GH_TOKEN_RE.sub("[redacted]", text)
     text = _GITHUB_PAT_RE.sub("[redacted]", text)
@@ -126,6 +129,11 @@ def redact(text):
     return text
 
 
+def redact(text):
+    """Scrub secret-shaped segments and personal paths from ``text``."""
+    return _scrub(text)
+
+
 def redact_file_path(token):
     """Scrub a repo-relative file token, re-adding a stripped leading ``/``.
 
@@ -133,11 +141,22 @@ def redact_file_path(token):
     ``/home/bob/x.py`` becomes ``home/bob/x.py``, evading :data:`_HOME_PATH_RE`.
     Re-introducing the leading separator before redacting means the same
     personal-path prefixes catch both forms (fit-1-17).
+
+    Repo-relative tokens are path-redacted WITHOUT the bare base64/hex run
+    patterns (finding #5): a 28-char alnum directory segment is a valid
+    directory name, and scrubbing it would corrupt ``src/.../file.js`` into
+    ``"[redacted]"``, breaking the folder scope and retiring the rule as a
+    "missing" ref. Context-anchored secret shapes (private keys, ``sk-…``,
+    ``ghp_…``, key=value, personal ``_HOME_PATH_RE`` prefixes via the re-added
+    ``/``) still scrub a token to ``"[redacted]"``. Absolute tokens keep the
+    full :func:`redact` behaviour: a personal absolute path is a boundary to
+    scrub, not a repo-relative path to preserve.
     """
     if isinstance(token, str) and token and not token.startswith("/"):
         candidate = "/" + token
-        if redact(candidate) != candidate:
+        if _scrub(candidate, apply_run_patterns=False) != candidate:
             return "[redacted]"
+        return _scrub(token, apply_run_patterns=False)
     return redact(token)
 
 
