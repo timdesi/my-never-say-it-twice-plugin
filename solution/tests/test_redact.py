@@ -102,10 +102,62 @@ class TestRedact(unittest.TestCase):
         out = redact("hash %s ends here" % token)
         self.assertNotIn(token, out)
 
+    def test_no_space_labeled_hex_still_redacts(self):
+        # Round-3 review minor: the labeled-hex matcher's docstring promises a
+        # `:`/`=` separator, but the regex required WHITESPACE after it, so
+        # `hash:0123...` and `salt=a1b2...` (no space) survived. The separator
+        # is now optional whitespace, so every anchored form scrubs. The label
+        # directly GLUED to the run (no word boundary) is an identifier, not a
+        # labeled secret, and must survive even as a long high-cardinality run.
+        run = "0123456789abcdef0123456789abcdef01234567"  # 40 hex, high cardinality
+        for text in ("hash:" + run, "salt=" + run, "signature " + run):
+            with self.subTest(text=text):
+                out = redact(text)
+                self.assertNotIn(run, out)
+                self.assertIn("[redacted]", out)
+        glued = "hash" + run
+        self.assertIn(glued, redact("value %s OK" % glued))
+
     def test_base64_run_removed(self):
         token = "AAAA" + "BBBB" + "CCCC" + "DDDD" + "EEEE" + "FFFF" + "GGGG" + "===="
         out = redact("signed %s ok" % token)
         self.assertNotIn(token, out)
+
+    def test_low_cardinality_bare_hex_still_redacts(self):
+        # Finding minor-A: the narrowed hex matcher keeps scrubbing a
+        # synthetic low-cardinality run ("a" + "1"*40) even without a label.
+        run = "a1" + "1" * 40
+        out = redact("got %s now" % run)
+        self.assertNotIn(run, out)
+        self.assertIn("[redacted]", out)
+
+    def test_high_cardinality_hex_sha_survives(self):
+        # Finding minor-A: a real high-cardinality git-SHA-shaped run (all 16
+        # hex digits, no secret label) survives in prose.
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        out = redact("merged until %s lands" % sha)
+        self.assertIn(sha, out)
+
+    def test_long_identifier_survives_in_prose(self):
+        # Finding minor-A: a mixed-case alnum identifier (base64-run shape)
+        # with no '+'/'/'=' survives in prose, and so does a base64url
+        # token with no padding.
+        ident = "SomeVeryLongDirectoryNameXyz"
+        out = redact("generated %s lives in src" % ident)
+        self.assertIn(ident, out)
+        jwtish = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        self.assertIn(jwtish, redact("held token %s" % jwtish))
+
+    def test_padded_base64_with_padding_or_plus_slash_still_redacts(self):
+        # Finding minor-A: base64 runs that carry '=' padding or a '+'/'/' char
+        # are still scrubbed (existing test_base64_run_removed covers the
+        # padding shape; the '+'/'/' shape is the new one).
+        padded = "ABCDEFGHIJKLMNOPQRSTUVWX" + "=="
+        out = redact("signed %s ok" % padded)
+        self.assertNotIn(padded, out)
+        plus = "A" * 20 + "+" + "b" * 20
+        out2 = redact("signed %s ok" % plus)
+        self.assertNotIn(plus, out2)
 
     def test_home_path_became_nothing(self):
         # Built at runtime: personal-path prefixes are routine prose that a

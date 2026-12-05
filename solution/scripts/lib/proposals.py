@@ -12,7 +12,7 @@ from .capture import new_id, utc_now
 from .paths import memory_dir
 from .redact import redact
 from .rules import NSIT_END, NSIT_START, normalize_text
-from .storage import read_json, write_json_atomic
+from .storage import read_json, review_lock, write_json_atomic
 
 
 def proposals_path(root):
@@ -25,7 +25,13 @@ def read_proposals(root):
 
 
 def save_proposals(root, proposals):
-    write_json_atomic(proposals_path(root), proposals)
+    # Every proposals.json WRITE is under review_lock (PR review minor-finding
+    # C): run_review rewrites the whole file under this lock, so a concurrent
+    # mark/append/expire must serialize against it or its read-modify-write
+    # would be clobbered by a stale-snapshot rewrite. read_proposals stays
+    # unlocked (atomic replace means a consistent snapshot either way).
+    with review_lock(root):
+        write_json_atomic(proposals_path(root), proposals)
 
 
 def new_proposal(*, target, kind, section="", target_line="", content="",
@@ -47,32 +53,37 @@ def new_proposal(*, target, kind, section="", target_line="", content="",
 
 
 def append_proposal(root, proposal):
-    items = read_proposals(root)
-    items.append(proposal)
-    save_proposals(root, items)
+    # The read-mutate-save is one atomic critical section under review_lock
+    # (which re-enters on the nested save_proposals call).
+    with review_lock(root):
+        items = read_proposals(root)
+        items.append(proposal)
+        save_proposals(root, items)
 
 
 def mark_proposal(root, proposal_id, state):
-    items = read_proposals(root)
-    for p in items:
-        if p.get("id") == proposal_id:
-            p["state"] = state
-    save_proposals(root, items)
+    with review_lock(root):
+        items = read_proposals(root)
+        for p in items:
+            if p.get("id") == proposal_id:
+                p["state"] = state
+        save_proposals(root, items)
 
 
 def expire_proposals(root, review_count):
     """Mark pending/shown proposals expired after ``expires_after_sessions``."""
-    items = read_proposals(root)
-    changed = False
-    for p in items:
-        if p.get("state") in ("pending", "shown"):
-            created_at = p.get("created_review", review_count)
-            budget = int(p.get("expires_after_sessions", 2))
-            if review_count - created_at >= budget:
-                p["state"] = "expired"
-                changed = True
-    if changed:
-        save_proposals(root, items)
+    with review_lock(root):
+        items = read_proposals(root)
+        changed = False
+        for p in items:
+            if p.get("state") in ("pending", "shown"):
+                created_at = p.get("created_review", review_count)
+                budget = int(p.get("expires_after_sessions", 2))
+                if review_count - created_at >= budget:
+                    p["state"] = "expired"
+                    changed = True
+        if changed:
+            save_proposals(root, items)
 
 
 def managed_block(content):

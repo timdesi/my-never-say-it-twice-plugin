@@ -101,6 +101,23 @@ class TestJsonlAppend(unittest.TestCase):
                     json.loads(line)
 
 
+class TestReviewLockReentrant(unittest.TestCase):
+    """Minor C: review_lock is thread-aware re-entrant so a same-thread
+    nesting (run_review holding it while a proposals writer takes it again)
+    completes instead of self-deadlocking on a second flock of a fresh FD."""
+
+    def test_review_lock_nests_same_thread(self):
+        with tempfile.TemporaryDirectory() as td:
+            with storage.review_lock(td):
+                with storage.review_lock(td):
+                    pass
+            # Deeply nested too.
+            with storage.review_lock(td):
+                with storage.review_lock(td):
+                    with storage.review_lock(td):
+                        pass
+
+
 class TestEnforceCaps(unittest.TestCase):
     def test_drops_oldest_by_line_count(self):
         with tempfile.TemporaryDirectory() as td:

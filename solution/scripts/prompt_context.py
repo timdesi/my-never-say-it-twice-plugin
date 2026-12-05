@@ -25,8 +25,11 @@ def handle(root, data):
     if not prompt:
         return None
 
-    # Side effect: decision-like user prompts are captured (job 1).
-    if capture.looks_like_decision(prompt):
+    # Side effect: decision-like user prompts are captured (job 1). Finding
+    # #3: a keyword-bearing QUESTION or a first-person counterfactual is NOT a
+    # directive and is never stored as a durable decision row — only a
+    # directive-shaped prompt promotes downstream.
+    if capture.looks_like_decision(prompt) and capture.looks_like_directive(prompt):
         capture.append_decision(
             root,
             text=prompt,

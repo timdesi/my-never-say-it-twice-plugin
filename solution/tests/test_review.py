@@ -6,6 +6,7 @@ _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -15,6 +16,7 @@ from lib.review import run_review
 
 import lib.review as review_mod
 import pre_tool
+import prompt_context
 
 
 def s(prefix, body, suffix=""):
@@ -1032,6 +1034,156 @@ class TestRuleWorthyIntent(unittest.TestCase):
             [],
         )
 
+    def test_question_keyword_prompt_no_row_no_rule_no_add_proposal(self):
+        # Finding #3 (capture + promotion): a keyword-bearing QUESTION is
+        # never stored as a durable decision row, and a durable row of that
+        # text can never become a rule or an add proposal.
+        td = make_project()
+        prompt_context.handle(td, {"prompt": "why do you never mention the api?",
+                                   "session_id": "s1", "prompt_id": "p1"})
+        self.assertEqual(decisions_of(td), [])
+        # Even a directly-appended durable row of the question form is inert.
+        capture.append_decision(
+            td, actor="user", text="why do you never mention the api?",
+            candidate=False,
+        )
+        run_review(td, session_id="s1")
+        self.assertEqual([r for r in rules_of(td) if "api" in r.text], [])
+        self.assertEqual(
+            [p for p in proposals_of(td)
+             if p["kind"] == "add" and "api" in p.get("content", "")],
+            [],
+        )
+
+    def test_never_mind_and_question_forms_infer_no_classifier(self):
+        # Finding #3 (classifier surface): a question-shaped command phrase
+        # never infers a deny classifier even though it contains the keyword.
+        self.assertEqual(
+            review_mod.infer_classifier("why do you never run npm publish?"),
+            ([], []),
+        )
+        # End-to-end: the durable question row promotes to no rule at all.
+        td = make_project()
+        capture.append_decision(
+            td, actor="user", text="why do you never run npm publish?",
+            candidate=False,
+        )
+        run_review(td, session_id="s1")
+        self.assertEqual([r for r in rules_of(td)], [])
+        self.assertEqual(
+            [p for p in proposals_of(td)
+             if p.get("forbid_text") or p.get("forbid_tools")],
+            [],
+        )
+
+    def test_questionless_and_third_person_never_forms_make_no_rule(self):
+        # Round-3 review major: the finding-#3 gate must close the ?-less
+        # leak — a wh-question without "?", an infinitive wh-question, an
+        # impersonal question inversion and a third-person statement still
+        # contain "never X", but none of them is a directive. They must never
+        # become a rule and must never infer a deny classifier (the old bug
+        # surfaced a project-wide forbid_text=["npm publish"] deny with
+        # block_after=3).
+        for text in (
+            "why do you never run npm publish",
+            "they never run npm publish",
+            "they never publish to npm",
+            # Round-3 review m1: ?-less infinitive / impersonal-question
+            # forms must not auto-enforce a project-wide deny either.
+            "how to never run npm publish",
+            "whether to never run npm publish",
+            "is there a way to never run npm publish",
+            "what to never run npm publish",
+            "when to never run npm publish",
+        ):
+            self.assertEqual(
+                review_mod.infer_classifier(text), ([], []), repr(text)
+            )
+            td = make_project()
+            capture.append_decision(
+                td, actor="user", text=text, candidate=False, session_id="s1",
+            )
+            run_review(td, session_id="s1")
+            self.assertEqual([r for r in rules_of(td)], [], repr(text))
+            self.assertEqual(
+                [p for p in proposals_of(td) if p["kind"] == "add"],
+                [],
+                repr(text),
+            )
+            self.assertEqual(
+                [p for p in proposals_of(td)
+                 if p.get("forbid_text") or p.get("forbid_tools")],
+                [],
+                repr(text),
+            )
+        # Capture surface: a ?-less wh/infinitive/impersonal-question prompt is
+        # not stored as a durable decision row at all.
+        td = make_project()
+        for prompt in (
+            "why do you never run npm publish",
+            "how to never run npm publish",
+            "whether to never run npm publish",
+            "is there a way to never run npm publish",
+        ):
+            with self.subTest(prompt=prompt):
+                prompt_context.handle(
+                    td, {"prompt": prompt, "session_id": "s1", "prompt_id": "p1"}
+                )
+                self.assertEqual(decisions_of(td), [])
+
+    def test_bare_first_person_negation_makes_no_rule(self):
+        # Round-3 review minor #4: "I never run npm publish" / "we don't ..."
+        # (bare first-person negation, no would/could) is a declaration, not a
+        # directive — it must not even promote to a remind-only rule + add
+        # proposal (decision #3 item 6 lists negated first-person statements
+        # as explicitly NOT directives).
+        for text in (
+            "I never run npm publish",
+            "we never run npm publish",
+            "we don't deploy on Fridays",
+        ):
+            self.assertEqual(
+                review_mod.infer_classifier(text), ([], []), repr(text)
+            )
+            td = make_project()
+            capture.append_decision(
+                td, actor="user", text=text, candidate=False, session_id="s1",
+            )
+            run_review(td, session_id="s1")
+            self.assertEqual([r for r in rules_of(td)], [], repr(text))
+            self.assertEqual(
+                [p for p in proposals_of(td) if p["kind"] == "add"],
+                [],
+                repr(text),
+            )
+
+    def test_imperative_and_temporal_directives_still_promote(self):
+        # Finding #3 (no false negatives): a real directive still promotes
+        # and still infers its deny classifier.
+        self.assertEqual(
+            review_mod.infer_classifier("Never run npm publish"),
+            ([], ["npm publish"]),
+        )
+        td = make_project()
+        capture.append_decision(
+            td, actor="user", text="Never run npm publish", candidate=False,
+        )
+        run_review(td, session_id="s1")
+        pubs = [r for r in rules_of(td) if "publish" in r.text]
+        self.assertEqual(len(pubs), 1)
+        self.assertEqual(pubs[0].forbid_text, ["npm publish"])
+        self.assertTrue(
+            any(p["kind"] == "add" and "publish" in p.get("content", "")
+                for p in proposals_of(td))
+        )
+        # The temporal-opener form stays directive-shaped and worthy.
+        self.assertTrue(
+            review_mod._rule_worthy({
+                "text": "From now on always run the smoke test",
+                "actor": "user", "files": [], "candidate": False,
+            })
+        )
+
     def test_file_named_directive_with_first_person_aside_keeps_rule(self):
         # Review m2: "Never edit dist/out.js because I would never hand-edit
         # it" is a genuine imperative appended with a first-person reason — the
@@ -1113,6 +1265,85 @@ class TestQuarantine(unittest.TestCase):
         )
         self.assertTrue(any(x.get("id") == "r_bad" for x in q))
         self.assertEqual([r.id for r in rules_mod.load_rules(td)], ["r_ok"])
+
+
+class TestProposalWritersLock(unittest.TestCase):
+    """Minor C: every proposals.json writer takes storage.review_lock, and the
+    lock is thread-aware re-entrant, so a mark_proposal that lands during a
+    run_review's wholesale rewrite of the file is never reverted."""
+
+    def test_mark_proposal_during_review_survives(self):
+        td = make_project()
+        a = proposals.new_proposal(
+            target="CLAUDE.md", kind="add", content="- a\n", review_count=1
+        )
+        # Never expire mid-run: only the mark/review race may touch A.
+        a["expires_after_sessions"] = 10 ** 6
+        proposals.append_proposal(td, a)
+
+        # Force the clobber window open deterministically: pause run_review in
+        # its wholesale proposals save (its only save_proposals call, after it
+        # has already read its snapshot) and run mark_proposal there. run_review
+        # holds review_lock across the whole body, so with the lock fix the
+        # marker BLOCKS until the review's write lands, then re-applies on the
+        # post-review file; without the lock the marker's in-window write is
+        # clobbered by the review's snapshot rewrite (the original 30-iteration
+        # race only caught that probabilisticially).
+        entered = threading.Event()
+        release = threading.Event()
+        orig_save = proposals.save_proposals
+        save_calls = {"n": 0}
+
+        def slow_save(root, items):
+            save_calls["n"] += 1
+            if save_calls["n"] == 1:
+                # The review's post-read wholesale write: hold it in flight.
+                entered.set()
+                if not release.wait(timeout=5):
+                    raise AssertionError("timed out waiting for release")
+            orig_save(root, items)
+
+        marker_started = threading.Event()
+        marker_done = threading.Event()
+
+        def marker_worker():
+            marker_started.set()
+            try:
+                proposals.mark_proposal(td, a["id"], "applied")
+            finally:
+                marker_done.set()
+
+        def review_worker():
+            try:
+                run_review(td, session_id="s1")
+            finally:
+                release.set()  # never leave the reviewer wedged on a failure
+
+        with mock.patch.object(proposals, "save_proposals", slow_save):
+            tr = threading.Thread(target=review_worker)
+            tm = threading.Thread(target=marker_worker)
+            tr.start()
+            self.assertTrue(entered.wait(timeout=5),
+                            "review never reached its wholesale save")
+            tm.start()
+            self.assertTrue(marker_started.wait(timeout=5))
+            # Deterministic guard: with the lock, the marker cannot complete
+            # while the reviewer is mid-save (it blocks on review_lock); a
+            # regression that unlocks mark_proposal completes here and is
+            # caught, because its write would be clobbered.
+            self.assertFalse(
+                marker_done.is_set(),
+                "mark_proposal completed during the review's in-flight "
+                "write — it would be reverted by the snapshot rewrite",
+            )
+            release.set()
+            tm.join(timeout=5)
+            tr.join(timeout=5)
+        self.assertFalse(tm.is_alive() or tr.is_alive())
+        projs = proposals_of(td)
+        by_id = {p["id"]: p for p in projs}
+        self.assertIn(a["id"], by_id)
+        self.assertEqual(by_id[a["id"]]["state"], "applied")
 
 
 if __name__ == "__main__":

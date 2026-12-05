@@ -268,6 +268,79 @@ class TestAppendFailure(unittest.TestCase):
             self.assertEqual(rows[0]["signature"], rows[1]["signature"])
 
 
+class TestLooksLikeDirective(unittest.TestCase):
+    """Finding #3: the shared directive-shape gate. A keyword-bearing prompt
+    is treated as a decision only when it is directive-shaped and not a
+    question; counterfactuals, never-mind idioms and past/agreement
+    statements are not directives."""
+
+    def test_question_keyword_prompt_is_not_a_directive(self):
+        # Round-3 review major: the finding-#3 gate must also reject the
+        # ?-less forms — a wh-question without "?" ("why do you never run npm
+        # publish"), a third-person statement ("they never run npm publish")
+        # and a bare first-person negation ("I never run npm publish") are
+        # declarative, not directives, even though they contain "never X".
+        for text in (
+            "why do you never mention the api?",
+            "never mind, let me check the api",
+            "I would never run npm publish",
+            "we agreed to split on Fridays",
+            "we decided to keep the old endpoint",
+            "why do you never run npm publish",
+            "they never run npm publish",
+            "they never publish to npm",
+            "I never run npm publish",
+            "we never run npm publish",
+            "the docs say they never run npm publish",
+            "they will never run npm publish",
+            "why would you never run npm publish",
+            # Round-3 review m1: ?-less infinitive wh-questions and impersonal
+            # subject-aux question inversions are questions too, even though
+            # they carry a "never X" verb phrase and no "?" — they must never
+            # auto-enforce a project-wide deny.
+            "how to never run npm publish",
+            "what to never run npm publish",
+            "when to never run npm publish",
+            "where to never run npm publish",
+            "why to never run npm publish",
+            "whether to never run npm publish",
+            "is there a way to never run npm publish",
+            "are there times you should never run npm publish",
+            "do you ever never run npm publish",
+            "how do i stop never publishing to npm",
+            "",
+            "?",
+        ):
+            self.assertFalse(capture.looks_like_directive(text), repr(text))
+
+    def test_directive_shapes_are_recognized(self):
+        for text in (
+            "Never run npm publish",
+            "From now on always run the smoke test",
+            "please deploy after review",
+            "remember: run the tests",
+            "until the migration merges, use the old endpoint",
+            "we should prefer the api layer",
+            "make sure the tests pass",
+            "  > always regenerate before commit",
+            "let's keep the api layer thin",
+            "I'd like to always run the smoke test",
+        ):
+            self.assertTrue(capture.looks_like_directive(text), repr(text))
+
+    def test_imperative_phrase_with_implied_subject_stays_a_directive(self):
+        # The imperative-verb-phrase signal keeps firing for a directive whose
+        # subject is implied (a path-named rule: "src/gen.js is generated,
+        # never edit it" is the M1 recovery shape), and the phrase survives a
+        # vocative/conditional lead-in that carries no explicit subject.
+        for text in (
+            "src/gen.js is generated, never edit it",
+            "when you see an error, never edit dist/out.js",
+            "hey you, never edit dist/out.js",
+        ):
+            self.assertTrue(capture.looks_like_directive(text), repr(text))
+
+
 class TestExtractFiles(unittest.TestCase):
     def test_basic_repo_relative_extraction(self):
         with tempfile.TemporaryDirectory() as td:

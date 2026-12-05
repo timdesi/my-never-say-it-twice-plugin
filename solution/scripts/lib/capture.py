@@ -68,6 +68,100 @@ _COMMON_WORDS = {
 
 _EXT_RE = re.compile(r"\.(py|js|ts|jsx|tsx|go|rs|java|rb|php|md|rst|json|ya?ml|sh|zsh|bash|c|h|cpp|hpp|css|html?|txt|toml|ini|cfg)$", re.IGNORECASE)
 
+# --- directive-shape gate (finding #3) ---------------------------------------
+# Shared by the decision-capture surface (prompt_context), rule-worthiness
+# (review._rule_worthy) and the deny classifier (review.infer_classifier): a
+# keyword-bearing QUESTION or a first-person counterfactual is never stored,
+# promoted, or auto-enforced. ``never mind`` is consistent with
+# review._NEVER_MIND_RE (the two must not drift apart).
+_NEVER_MIND_RE = re.compile(r"\bnever\s+mind\b", re.IGNORECASE)
+
+_DIRECTIVE_OPENERS = (
+    "always", "never", "please", "remember", "ensure", "make sure", "use",
+    "keep", "run", "edit", "write", "prefer", "avoid", "do not", "don't",
+    "don t", "stop", "start", "check", "install", "update", "deploy",
+    "publish", "delete", "remove", "rename", "commit", "push", "create",
+    "move",
+)
+_TEMPORAL_OPENERS = ("from now on", "going forward", "until", "once", "whenever")
+_OPENER_ALTS = "|".join(
+    re.escape(o) for o in (_DIRECTIVE_OPENERS + _TEMPORAL_OPENERS)
+)
+# An opener must be a whole leading word (or phrase), optionally followed by a
+# single ':' ("remember: run the tests"), then whitespace or end-of-string.
+_OPENER_RE = re.compile(r"^(?:" + _OPENER_ALTS + r")(?::(?=\s|$)|(?=\s|$))", re.IGNORECASE)
+
+_FIRST_PERSON_DIRECTIVE_RE = re.compile(
+    r"^(?:we|i)\s+(?:want|need|should|must|will|'ll)\b", re.IGNORECASE
+)
+_LETS_DIRECTIVE_RE = re.compile(r"^let's\b", re.IGNORECASE)
+_WOULD_LIKE_RE = re.compile(r"^(?:i|we)(?:'d\s+like| would like)\b", re.IGNORECASE)
+
+# A genuine imperative verb phrase anywhere in the text ("src/gen.js is
+# generated, never edit it", "never edit dist/out.js") is directive-shaped
+# even when a path/file is the leading subject — the leading-shape openers
+# above miss these (round-2 M1 recovery keeps a verbatim re-assertion of a
+# disabled file rule promoting). It must NOT fire inside a first-person
+# counterfactual ("I would never run npm publish"), so the counterfactual
+# regex below guards it. Group 1 is the trigger word ("never"/"always"/…),
+# so :func:`looks_like_directive` can inspect what precedes it.
+_IMPERATIVE_PHRASE_RE = re.compile(
+    r"\b(never|always|do\s+not|don'?t|stop)\s+"
+    r"(?:edit|write|modify|overwrite|delete|remove|rename|run|execute|"
+    r"publish|install|deploy|commit|push|type|use|keep|check|start)\b",
+    re.IGNORECASE,
+)
+
+# A "never/always X" phrase is an IMPERATIVE only when its clause is not
+# anchored to an explicit subject. "why do you never run npm publish", "they
+# never run npm publish" and "I never run npm publish" are a ?-less question,
+# a third-person statement and a first-person declaration — none of them a
+# directive (round-3 review major: the finding-#3 leak survives for every
+# shape that is not first-person and does not end in "?"; decision #3 item 6:
+# negated first-person statements are explicitly NOT directives). Four guards
+# (all "leading shape" — a subject that precedes the phrase anchors it as a
+# declaration, not a directive):
+#   * the sentence must not LEAD with a subject pronoun ("you/they/he/she/it/
+#     I/we/...") or with a wh-question + its interrogative auxiliary ("why do
+#     you never run ...", "how would they ..."),
+#   * it must not LEAD with an infinitive wh-question marker ("how/what/when/
+#     where/why/whether to never ..." — the "to" is the infinitive marker, not
+#     the interrogative auxiliary of the first guard, so "how to never run npm
+#     publish" is a ?-less question, round-3 review m1),
+#   * it must not LEAD with a subject–aux question inversion ("is/are/… there/
+#     it/a way to never ...", "do you ever never ...", round-3 review m1), and
+#   * the matched phrase must not sit right behind a subject pronoun or
+#     wh-word ("the docs say THEY never run npm publish", "they WILL never…").
+# A conditional directive ("when you see an error, never edit dist/out.js")
+# is NOT a question: "when" without an interrogative auxiliary or infinitive
+# marker, or a vocative before the phrase, does not trigger the guards.
+_IMPERATIVE_SUBJECT_LEAD_RE = re.compile(
+    r"^(?:why|what|when|where|who|whom|whose|how)"
+    r"\s+(?:do|does|did|are|is|am|was|were|can|could|would|should|will|shall|"
+    r"may|might|have|has|had)\b"
+    r"|^(?:how|what|when|where|why|whether)\s+to\b"
+    r"|^(?:is|are|was|were|do|does|did|can|could|would|should|will|shall|"
+    r"may|might)\s+(?:there|it|a|an|the|you|we|they)\b"
+    r"|^(?:i|we|you|they|he|she|it|this|that|these|those)\b",
+    re.IGNORECASE,
+)
+_IMPERATIVE_SUBJECT_BEFORE_RE = re.compile(
+    r"\b(?:i|we|you|they|he|she|it|who|what)\s+(?:[a-z]+\s+){0,2}?$",
+    re.IGNORECASE,
+)
+# First-person counterfactual / factual declaration ("I would never X",
+# "I'd never X", "I had never X", "I do not X") is a speaking-style
+# statement, not a directive — the named finding #3 regression. Directive
+# modals (should/must/will/'ll) are deliberately NOT excluded here: the plan
+# treats "we should/must X" as a first-person directive (its classifier is
+# gated separately in review). Mirrors review's counterfactual/negated
+# gates; the two must not drift apart.
+_COUNTERFACTUAL_RE = re.compile(
+    r"\b(?:i|we)(?:\s+(?:would|could|had|have|has|do|does|did)"
+    r"|\s*'(?:d|ve))\s+(?:never|not)\b",
+    re.IGNORECASE,
+)
+
 
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc)
@@ -81,6 +175,58 @@ def new_id(prefix):
 
 def looks_like_decision(text):
     return bool(text and _DECISION_RE.search(text))
+
+
+def looks_like_directive(text):
+    """True when ``text`` is directive-shaped (imperative / first-person
+    directive / temporal opener) and is not a question.
+
+    The directive gate (finding #3) is shared by the decision-capture surface
+    (``prompt_context``), rule-worthiness (``review._rule_worthy``) and the
+    deny classifier (``review.infer_classifier``): a keyword-bearing QUESTION
+    ("why do you never run npm publish?") or a first-person counterfactual
+    ("I would never ...") is never stored, promoted, or auto-enforced. The
+    keyword detector (:func:`looks_like_decision`) is unchanged; this is the
+    stricter shape check applied on top of it.
+    """
+    t = str(text or "").strip()
+    if not t:
+        return False
+    if t.endswith("?"):
+        return False
+    if _NEVER_MIND_RE.search(t):
+        return False
+    t = re.sub("^[\\s*>\\-\\\"'\\u201c\\u201d]+", "", t)
+    if not t:
+        return False
+    if _FIRST_PERSON_DIRECTIVE_RE.match(t):
+        return True
+    if _LETS_DIRECTIVE_RE.match(t):
+        return True
+    if _WOULD_LIKE_RE.match(t):
+        return True
+    # A first-person counterfactual is never a directive.
+    if _COUNTERFACTUAL_RE.search(t):
+        return False
+    if _OPENER_RE.match(t):
+        return True
+    # A genuine imperative verb phrase anywhere counts (a path-named rule such
+    # as "src/gen.js is generated, never edit it" is a directive) — but only
+    # when the clause is not anchored to an explicit subject: a ?-less wh-
+    # question ("why do you never run npm publish" / the infinitive "how to
+    # never run npm publish" / "is there a way to never run npm publish"), a
+    # third-person statement ("they never run npm publish") and a bare first-
+    # person negation ("I never run npm publish") are declarative, not
+    # directives (round-3 review major m1; decision #3 item 6). The
+    # counterfactual check above already excludes "I/we would never …".
+    m = _IMPERATIVE_PHRASE_RE.search(t)
+    if not m:
+        return False
+    if _IMPERATIVE_SUBJECT_LEAD_RE.match(t):
+        return False
+    if _IMPERATIVE_SUBJECT_BEFORE_RE.search(t[: m.start(1)]):
+        return False
+    return True
 
 
 def parse_memory_markers(last_message):

@@ -165,6 +165,15 @@ def capture_agent_decisions(root, session_id, prompt_id, last_assistant_message)
 
 def infer_classifier(text):
     """Deterministic forbid_tools/forbid_text inference from rule text."""
+    # Finding #3: a deny classifier is inferred only from DIRECTIVE-shaped
+    # text. A command-shaped question ("why do you never run npm publish?")
+    # and a first-person counterfactual ("I would never ...") never emit a
+    # forbid_text/forbid_tools. The keyword-bearing check below then covers
+    # the idioms that survive as directives ("We should never deploy on
+    # Fridays" is directive-shaped but its first-person negation must not
+    # become a deny).
+    if not capture.looks_like_directive(text):
+        return ([], [])
     # Finding #4: a negated/idiomatic statement can never become a deny — "I
     # would never run npm publish" or "We should never deploy" is a
     # speaking-style declaration, not an imperative instruction. Only genuine
@@ -210,7 +219,10 @@ def _rule_worthy(row):
         return True
     if row.get("actor") == "agent" and not row.get("candidate"):
         return True
-    return bool(re.search(r"\b(always|never|from now on)\b", text, re.IGNORECASE))
+    # Finding #3: the bare keywords fallback is gone — a durable user row
+    # promotes only via the directive shape (imperative / first-person
+    # directive / temporal opener), not by merely containing a keyword.
+    return capture.looks_like_directive(text)
 
 
 def candidate_from_decision(root, row):

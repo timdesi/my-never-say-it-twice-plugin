@@ -82,6 +82,31 @@ class TestDecisionCapture(unittest.TestCase):
             self.assertEqual(rows[0]["actor"], "user")
             self.assertIn("stays clean", rows[0]["reason_hint"])
 
+    def test_question_keyword_prompt_writes_nothing(self):
+        # Finding #3 (capture surface): a prompt that contains a decision
+        # keyword but is a QUESTION is not a directive, so it is never stored
+        # as a durable decision row. The round-3 major also closes the ?-less
+        # form: a wh-question without "?", an infinitive wh-question and an
+        # impersonal question inversion are still questions, not directives
+        # (review m1).
+        for prompt in (
+            "why do you never mention the api?",
+            "why do you never run npm publish",
+            "how to never run npm publish",
+            "whether to never run npm publish",
+            "is there a way to never run npm publish",
+        ):
+            with self.subTest(prompt=prompt):
+                td = tempfile.TemporaryDirectory()
+                try:
+                    prompt_context.handle(
+                        td.name,
+                        {"prompt": prompt, "session_id": "s1"},
+                    )
+                    self.assertEqual(read_decisions(td.name), [])
+                finally:
+                    td.cleanup()
+
     def test_plain_prompt_writes_nothing(self):
         with tempfile.TemporaryDirectory() as td:
             prompt_context.handle(td, {"prompt": "what's the time?", "session_id": "s1"})

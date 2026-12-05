@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import tempfile
+import threading
 
 from .paths import memory_dir
 
@@ -161,19 +162,62 @@ def review_lock(root):
     writes so the window stays as small as the guarantee needs; ``update_meta``
     (which takes the separate ``.meta.lock``) may nest inside it safely because
     nothing acquires those locks in the reverse order.
+
+    Thread-aware **re-entrant** (PR review finding minor-C): every
+    ``proposals.json`` writer takes this lock too, and ``run_review`` calls
+    those writers while already holding it — so same-thread nesting must bump
+    a depth counter instead of opening a second FD and ``flock``-ing it (a
+    fresh open file description self-deadlocks against the one already held).
+    Cross-process and cross-*thread* serialization is unchanged: a second
+    holder on a different thread/process still blocks on the real ``flock``.
     """
     lock_path = os.path.join(memory_dir(root), "state", ".review.lock")
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
 
     class _ReviewLock:
         def __enter__(self):
+            tid = threading.get_ident()
+            with _review_lock_registry_guard:
+                entry = _review_lock_registry.get(lock_path)
+                if entry and entry[0] == tid:
+                    # Same-thread re-entry: bump depth, no new FD/flock (a
+                    # second flock on a separate open file description would
+                    # self-deadlock).
+                    _review_lock_registry[lock_path] = (tid, entry[1] + 1)
+                    self._owns_file = False
+                    return self
+            # New holder (this or another thread, another process): serialize
+            # with a real flock before registering.
             self._file = open(lock_path, "a")
             fcntl.flock(self._file.fileno(), fcntl.LOCK_EX)
+            with _review_lock_registry_guard:
+                _review_lock_registry[lock_path] = (tid, 1)
+            self._owns_file = True
             return self
 
         def __exit__(self, exc_type, exc, tb):
+            tid = threading.get_ident()
+            if not self._owns_file:
+                with _review_lock_registry_guard:
+                    entry = _review_lock_registry.get(lock_path)
+                    if entry and entry[1] > 1:
+                        _review_lock_registry[lock_path] = (tid, entry[1] - 1)
+                return False
+            with _review_lock_registry_guard:
+                entry = _review_lock_registry.get(lock_path)
+                if entry and entry[1] > 1:
+                    _review_lock_registry[lock_path] = (tid, entry[1] - 1)
+                else:
+                    _review_lock_registry.pop(lock_path, None)
             fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
             self._file.close()
             return False
 
     return _ReviewLock()
+
+
+# Per-process registry of review_lock holders: lock_path ->
+# (holding thread id, nesting depth). Guarded by its own lock so the
+# same-thread re-entrancy check is atomic across threads.
+_review_lock_registry = {}
+_review_lock_registry_guard = threading.Lock()

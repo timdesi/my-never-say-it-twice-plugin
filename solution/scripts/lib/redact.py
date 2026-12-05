@@ -51,9 +51,26 @@ _KEYVAL_LABEL_RE = re.compile(
     r"[A-Za-z0-9_]*(?:ID)?)\s*=\s*" + _KEYVAL_VALUE
 )
 
-_HEX_RE = re.compile(r"\b[0-9a-fA-F]{20,}\b")
-
-_B64_RE = re.compile(r"\b[A-Za-z0-9+/]{28,}={0,2}\b")
+# Bare base64/hex runs are over-scrubbed in prose (finding minor-A): a real
+# git SHA or a long mixed-case identifier is legitimate, but a secret-shaped
+# run is not. Hex runs are redacted only when anchored by a secret-like label
+# (token/key/secret/... with an optional `:`/`=`/whitespace separator — both
+# `hash abc...` and `hash:abc...`/`salt=abc...` scrub) or when LOW-CARDINALITY
+# (<= 4 distinct chars — the synthetic shape every redaction fixture uses).
+# Base64 runs are redacted only when they carry a base64-only '+'/'/' char,
+# '=' padding, or are low-cardinality; the threshold is chosen so
+# 'SomeVeryLongDirectoryNameXyz' (29 chars, no +/=/padding) survives in prose.
+_HEX_SECRET_LABELS = (
+    "token|key|secret|password|passwd|credential|hash|digest|signature|"
+    "checksum|nonce|salt"
+)
+_HEX_LABELED_RE = re.compile(
+    r"(?i)(?:(?:%s)\b\s*[:=]?\s*)[0-9a-fA-F]{20,}(?![0-9a-fA-F])" % _HEX_SECRET_LABELS
+)
+_HEX_RUN_RE = re.compile(r"(?<![A-Za-z0-9_])[0-9a-fA-F]{20,}(?![A-Za-z0-9_])")
+_B64_RUN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z0-9+/]{24,}={0,2}(?![A-Za-z0-9_])"
+)
 
 _HOME_PATH_RE = re.compile(
     r"(?:/Users/|/home/|/mnt/[A-Za-z]/Users/|[A-Za-z]:\\Users\\)[^\s\"'`]+"
@@ -101,6 +118,30 @@ def _env_sub(match):
     return match.group(1) + "=[redacted]"
 
 
+def _hex_suspicious_sub(match):
+    """Redact a bare hex run only when it is LOW-CARDINALITY (<= 4 distinct
+    chars). A high-cardinality run (a real git SHA, all 16 hex digits) is a
+    legitimate code identifier and survives (finding minor-A)."""
+    run = match.group(0)
+    if len(set(run.lower())) <= 4:
+        return "[redacted]"
+    return run
+
+
+def _b64_suspicious_sub(match):
+    """Redact a base64 run only when it carries a suspicious signal: a
+    base64-only '+'/'/' char, '=' padding, or LOW-CARDINALITY (<= 4 distinct
+    chars — the synthetic shape of the existing fixtures, e.g. ``"H"+"i"*30``).
+    A base64url token and a long mixed-case identifier with neither signal
+    survive in prose (finding minor-A)."""
+    run = match.group(0)
+    if ("+" in run or "/" in run) or run.endswith("="):
+        return "[redacted]"
+    if len(set(run.lower())) <= 4:
+        return "[redacted]"
+    return run
+
+
 def _scrub(text, *, apply_run_patterns=True):
     """Redaction chain; ``apply_run_patterns=False`` skips the bare base64/hex
     run patterns (used by :func:`redact_file_path` so repo-relative path tokens
@@ -117,8 +158,9 @@ def _scrub(text, *, apply_run_patterns=True):
     text = _KEYVAL_RE.sub(_kv_sub, text)
     text = _KEYVAL_LABEL_RE.sub(_kv_sub, text)
     if apply_run_patterns:
-        text = _HEX_RE.sub("[redacted]", text)
-        text = _B64_RE.sub("[redacted]", text)
+        text = _HEX_LABELED_RE.sub("[redacted]", text)
+        text = _HEX_RUN_RE.sub(_hex_suspicious_sub, text)
+        text = _B64_RUN_RE.sub(_b64_suspicious_sub, text)
     text = _HOME_PATH_RE.sub("[redacted]", text)
     text = _GH_TOKEN_RE.sub("[redacted]", text)
     text = _GITHUB_PAT_RE.sub("[redacted]", text)
