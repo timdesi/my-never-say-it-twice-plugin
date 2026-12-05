@@ -37,20 +37,25 @@ def handle(root, data=None):
     meta = storage.read_meta(root)
     if not meta:
         return None
-    # Compact per-session markers: keep only the session that is ending.
     session_id = str(data.get("session_id") or "")
-    for key in ("remind_shown", "proposals_shown"):
-        markers = meta.get(key)
-        if isinstance(markers, dict) and session_id:
-            stale = [sid for sid in markers if sid != session_id]
-            for sid in stale:
-                del markers[sid]
-    # Re-load telemetry counts in-session re-loads only: drop it at the
-    # session boundary so cumulative one-off loads can never trip the
-    # native-enforcement proposal threshold (fit-1-2).
-    if "rule_loaded" in meta:
-        meta["rule_loaded"] = {}
-    storage.write_meta(root, meta)
+
+    # Compact per-session markers and reset re-load telemetry in one locked
+    # read-modify-write (PR review minor-2): a concurrent hook's meta update
+    # must not be clobbered by an unlocked snapshot write.
+    def _compact(meta):
+        for key in ("remind_shown", "proposals_shown"):
+            markers = meta.get(key)
+            if isinstance(markers, dict) and session_id:
+                stale = [sid for sid in markers if sid != session_id]
+                for sid in stale:
+                    del markers[sid]
+        # Re-load telemetry counts in-session re-loads only: drop it at the
+        # session boundary so cumulative one-off loads can never trip the
+        # native-enforcement proposal threshold (fit-1-2).
+        if "rule_loaded" in meta:
+            meta["rule_loaded"] = {}
+
+    storage.update_meta(root, _compact)
     return None
 
 

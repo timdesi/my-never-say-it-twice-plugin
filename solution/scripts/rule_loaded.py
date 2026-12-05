@@ -45,11 +45,16 @@ def handle(root, data):
     path = str(data.get("instruction_path") or data.get("path") or "")
     if not path:
         return None
-    meta = storage.read_meta(root)
-    counters = meta.setdefault("rule_loaded", {})
     key = _count_key(root, path)
-    counters[key] = counters.get(key, 0) + 1
-    storage.write_meta(root, meta)
+
+    # Locked read-modify-write (PR review minor-2): a concurrent hook's counter
+    # bump must not be lost by a plain unlocked read-increment-write of
+    # meta.json. The mutator runs under .meta.lock with the latest meta.
+    def _bump(meta):
+        counters = meta.setdefault("rule_loaded", {})
+        counters[key] = counters.get(key, 0) + 1
+
+    storage.update_meta(root, _bump)
     return None
 
 

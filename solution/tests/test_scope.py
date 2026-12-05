@@ -76,6 +76,25 @@ class TestPathMatching(unittest.TestCase):
         # The trust check happens at the path level; matching stays in-root.
         self.assertFalse(rules.match_path(root, r, "/etc/passwd"))
 
+    def test_symlinked_root_alias_matches_canonical_candidate(self):
+        # M1 regression: match_path anchors BOTH sides canonically
+        # (realpath), so a folder rule under a root reached through a symlink
+        # alias still matches a candidate inside the real dir. Pre-fix the
+        # canonical candidate failed relpath against the lexical alias root
+        # (rel starts "..") and the rule was silently skipped. The in-root
+        # trust check (out-of-root candidates never match) is preserved.
+        with tempfile.TemporaryDirectory() as real, \
+                tempfile.TemporaryDirectory() as holder:
+            alias = os.path.join(holder, "proj")
+            os.symlink(real, alias)
+            r = rule(paths=["scripts/**"])
+            for candidate in (
+                os.path.join(real, "scripts", "out.js"),   # canonical spelling
+                os.path.join(alias, "scripts", "out.js"),  # lexical spelling
+            ):
+                self.assertTrue(rules.match_path(alias, r, candidate), candidate)
+            self.assertFalse(rules.match_path(alias, r, "/etc/passwd"))
+
 
 class TestPromptMatching(unittest.TestCase):
     def test_keyword_match_case_insensitive(self):

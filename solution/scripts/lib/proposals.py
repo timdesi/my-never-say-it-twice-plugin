@@ -139,7 +139,7 @@ def apply_proposal(target_content, proposal):
             return target_content
         prefix, inner, suffix = mb
         if kind == "replace" and proposal.get("target_line"):
-            old = proposal["target_line"]
+            old = (proposal.get("target_line") or "").rstrip("\n")
             inner_lines = inner.splitlines(keepends=True)
             inner_lines = [
                 ln for ln in inner_lines if ln.rstrip("\n") != old

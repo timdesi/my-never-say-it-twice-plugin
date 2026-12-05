@@ -56,6 +56,17 @@ class TestUntilFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             self.assertFalse(staleness.until_satisfied(td, r))
 
+    def test_missing_file_target_still_done(self):
+        # The correct meaning of "until X is gone": a genuinely missing
+        # file: target stays "done". The plugin simply never fabricates such
+        # a target for an unresolvable merge phrase (PR #1), so a "done" here
+        # is intentional, not a bug to "fix" into unsatisfied.
+        with tempfile.TemporaryDirectory() as td:
+            r = rule(until="file:" + "ghost.py")
+            self.assertTrue(staleness.until_satisfied(td, r))
+            status, _ = staleness.evaluate_rule(td, r)
+            self.assertEqual(status, "done")
+
 
 class TestUntilSymbol(unittest.TestCase):
     def test_done_when_symbol_absent(self):

@@ -6,11 +6,13 @@ _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from lib import capture, proposals, rules as rules_mod, storage
 from lib.rules import NSIT_END, NSIT_START, Rule
 from lib.review import run_review
 
+import lib.review as review_mod
 import pre_tool
 
 
@@ -89,6 +91,49 @@ class TestMemoryMarkerCapture(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertTrue(rows[0]["candidate"])
 
+    def test_non_marker_never_reply_yields_no_add_proposal(self):
+        # PR #2: a possible-agreement candidate row (stored for provenance)
+        # must never be promoted to a rule + add proposal on its own strength;
+        # only a durable (candidate=False) row — a MEMORY: marker or a captured
+        # user decision — can become a rule.
+        td = make_project()
+        run_review(td, session_id="s1",
+                   last_assistant_message="We should never deploy on Fridays.")
+        rows = decisions_of(td)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["candidate"])
+        self.assertEqual([r for r in rules_of(td) if "deploy" in r.text], [])
+        self.assertEqual(
+            [p for p in proposals_of(td)
+             if p["kind"] == "add" and "deploy" in p.get("content", "")],
+            [],
+        )
+
+    def test_candidate_confirmed_by_later_memory_marker_is_promoted(self):
+        # PR #2 confirmation path: a later durable MEMORY: row with the same
+        # text promotes normally (dedup_merge suppresses a repeat).
+        td = make_project()
+        run_review(td, session_id="s1",
+                   last_assistant_message="From now on never edit generated files.")
+        self.assertEqual(len(decisions_of(td)), 1)
+        self.assertTrue(decisions_of(td)[0]["candidate"])
+        self.assertEqual(
+            [r for r in rules_of(td) if "generated files" in r.text], []
+        )
+        run_review(td, session_id="s2",
+                   last_assistant_message="MEMORY: never edit generated files.")
+        durable = [
+            r for r in decisions_of(td)
+            if r["actor"] == "agent" and not r["candidate"]
+        ]
+        self.assertEqual(len(durable), 1)
+        self.assertEqual(
+            len([r for r in rules_of(td) if "generated files" in r.text]), 1
+        )
+        self.assertEqual(
+            len([p for p in proposals_of(td) if p["kind"] == "add"]), 1
+        )
+
 
 class TestFailureDistillation(unittest.TestCase):
     def _seed_two_failures(self, td):
@@ -126,6 +171,42 @@ class TestFailureDistillation(unittest.TestCase):
         self.assertEqual(len(proposals_of(td)), 1)
         learning = [r for r in rules_of(td) if r.kind == "learning"]
         self.assertEqual(len(learning), 1)
+
+    def test_identical_failures_across_windows_learn(self):
+        # PR #3: the ≥2 same-signature gate is CUMULATIVE across the whole
+        # failures log, not per Stop-window — rows are never consumed, so a
+        # signature that reaches 2 across separate sessions still learns.
+        td = make_project()
+        capture.append_failure(td, tool_name="Bash", command="npm test",
+                               error="Error: 1 test failed", session_id="s1")
+        run_review(td, session_id="s1")
+        self.assertEqual([r for r in rules_of(td) if r.kind == "learning"], [])
+        self.assertEqual(len(failures_of(td)), 1)  # row stays raw, unconsumed
+        capture.append_failure(td, tool_name="Bash", command="npm test",
+                               error="Error: 1 test failed", session_id="s2")
+        run_review(td, session_id="s2")
+        learning = [r for r in rules_of(td) if r.kind == "learning"]
+        self.assertEqual(len(learning), 1)
+        self.assertEqual(len(failures_of(td)), 2)
+        self.assertEqual(len([p for p in proposals_of(td) if p["kind"] == "add"]), 1)
+
+    def test_failure_learning_text_is_single_line(self):
+        # m1 (impl review): the learning-rule body built from failure rows
+        # must be collapsed to one logical line (invariant #6), so a
+        # multi-line error can never embed a "\n" into rules.json/proposals.
+        td = make_project()
+        for _ in range(2):
+            capture.append_failure(td, tool_name="Bash", command="npm test",
+                                   error="boom\nsecond line", session_id="s1")
+        run_review(td, session_id="s1")
+        learning = [r for r in rules_of(td) if r.kind == "learning"]
+        self.assertEqual(len(learning), 1)
+        self.assertNotIn("\n", learning[0].text)
+        adds = [p for p in proposals_of(td) if p["kind"] == "add"]
+        self.assertEqual(len(adds), 1)
+        # Content is the exact one-line rule text + a single trailing line
+        # terminator (no embedded newline from the multi-line error).
+        self.assertEqual(adds[0]["content"], "- %s\n" % learning[0].text)
 
 
 class TestConflictAndReplace(unittest.TestCase):
@@ -173,6 +254,50 @@ class TestConflictAndReplace(unittest.TestCase):
         self.assertEqual(len(same), 1)
         self.assertIn("native", same[0].source)
         self.assertIn("capture", same[0].source)
+
+    def test_multiline_candidate_builds_single_line_proposals(self):
+        # PR #4: multi-line captured text must collapse to one logical line in
+        # the stored rule and in every add/replace/remove proposal built from
+        # it, so proposals.apply_proposal's per-line compare really matches.
+        td = make_project()
+        capture.append_decision(
+            td,
+            text="Always regenerate the docs.\nThey are rebuilt by the CI pipeline.",
+            actor="user", session_id="s1",
+        )
+        run_review(td, session_id="s1")
+        rls = rules_of(td)
+        self.assertEqual(len(rls), 1)
+        self.assertNotIn("\n", rls[0].text)
+        self.assertEqual(
+            rls[0].text,
+            "Always regenerate the docs. They are rebuilt by the CI pipeline.",
+        )
+        for p in proposals_of(td):
+            if p["kind"] in ("add", "replace", "remove"):
+                self.assertNotIn("\n", p.get("target_line", ""))
+                self.assertNotIn("\n", p.get("content", "").rstrip("\n"))
+
+    def test_multiline_remove_target_really_removes_line(self):
+        # PR #4 end-to-end: a remove proposal for a multi-line rule whose
+        # single-line rendering already sits in the managed block must carry a
+        # single-line target so applying it removes the superseded line.
+        line = "- never edit dist/out.js. It is generated."
+        claude = "# Repo\n" + NSIT_START + "\n" + line + "\n" + NSIT_END + "\n"
+        td = make_project(claude)
+        rules_mod.save_rules(
+            td,
+            [Rule(id="r_u", text="never edit dist/out.js.\nIt is generated.",
+                  until="file:" + "ghost-xyz")],
+        )
+        run_review(td, session_id="s1")
+        removes = [p for p in proposals_of(td) if p["kind"] == "remove"]
+        self.assertEqual(len(removes), 1)
+        p = removes[0]
+        self.assertNotIn("\n", p["target_line"])
+        self.assertEqual(p["target_line"], "- never edit dist/out.js. It is generated.")
+        out = proposals.apply_proposal(claude, p)
+        self.assertNotIn("never edit dist/out.js", out)
 
 
 class TestNativeSecrets(unittest.TestCase):
@@ -338,6 +463,27 @@ class TestConfinementAndInvariants(unittest.TestCase):
         self.assertEqual(rules_of(td)[0].status, "done")
         self.assertNotIn("use the gen script", memory_of(td))
 
+    def test_unresolvable_until_not_retired_same_stop(self):
+        # PR #1: a rule with an unresolvable merge-style until target must be
+        # stored with until == "" and stay active — never fabricated into a
+        # missing file: target that vacuously retires it in the same Stop that
+        # created it (and offers a remove for a rule that just appeared).
+        td = make_project()
+        capture.append_decision(
+            td,
+            text="Never deploy until the api migration is merged.",
+            actor="user", session_id="s1",
+        )
+        run_review(td, session_id="s1")
+        rls = rules_of(td)
+        self.assertEqual(len(rls), 1)
+        self.assertEqual(rls[0].until, "")
+        self.assertEqual(rls[0].status, "active")
+        self.assertEqual([p for p in proposals_of(td) if p["kind"] == "remove"], [])
+        run_review(td, session_id="s2")
+        self.assertEqual(rules_of(td)[0].status, "active")
+        self.assertEqual([p for p in proposals_of(td) if p["kind"] == "remove"], [])
+
     def test_duplicate_proposal_expiry_after_sessions(self):
         td = make_project()
         capture.append_failure(td, tool_name="Bash", command="npm test",
@@ -350,6 +496,23 @@ class TestConfinementAndInvariants(unittest.TestCase):
         props = proposals_of(td)
         adds = [p["state"] for p in props if p.get("kind") == "add"]
         self.assertTrue(all(st != "pending" for st in adds), adds)
+
+    def test_run_review_preserves_unrelated_meta_fields(self):
+        # minor-2: run_review's final meta persist must be a locked merge
+        # (update_meta), preserving fields another hook set concurrently —
+        # never a snapshot clobber that drops rule_loaded or a sentinel.
+        td = make_project()
+        storage.update_meta(td, lambda m: m.update({
+            "rule_loaded": {"CLAUDE.md": 5},
+            "sentinel": "keep-me",
+        }))
+        run_review(td, session_id="s1",
+                   last_assistant_message="MEMORY: Always use the api layer\n")
+        meta = storage.read_meta(td)
+        self.assertEqual(meta.get("sentinel"), "keep-me")
+        self.assertEqual(meta.get("rule_loaded"), {"CLAUDE.md": 5})
+        self.assertTrue(meta.get("last_review_ts"))
+        self.assertGreaterEqual(int(meta.get("review_count") or 0), 1)
 
 
 class TestEntryPointStalenessAndSecrets(unittest.TestCase):
@@ -440,6 +603,59 @@ class TestEntryPointStalenessAndSecrets(unittest.TestCase):
         for i in range(5):
             run_review(td, session_id="s%d" % (i + 2))
         self.assertTrue(live_removes())
+
+
+class TestReviewCutoffAndDedup(unittest.TestCase):
+    """PR review minor-1 (cutoff before the reads) and minor-3 (enforce dedup)."""
+
+    def test_decision_appended_during_review_is_distilled_next_window(self):
+        # minor-1: the review cutoff is captured before the raw-log reads, so a
+        # decision appended mid-review by a non-locked writer (e.g. the
+        # UserPromptSubmit append) is distilled by the NEXT review, never lost
+        # between the read and an end-of-review stamp.
+        td = make_project()
+        real_decisions_since = review_mod.decisions_since
+        state = {"calls": 0}
+
+        def sniffing(root, last_ts):
+            state["calls"] += 1
+            rows = real_decisions_since(root, last_ts)
+            if state["calls"] == 1:
+                capture.append_decision(
+                    td, text="Always run the smoke test.", actor="user",
+                    session_id="s_mid",
+                )
+            return rows
+
+        with mock.patch.object(review_mod, "decisions_since", side_effect=sniffing):
+            run_review(td, session_id="s1")
+        self.assertEqual([r for r in rules_of(td) if "smoke test" in r.text], [])
+        run_review(td, session_id="s2")
+        self.assertEqual(
+            len([r for r in rules_of(td) if "smoke test" in r.text]), 1
+        )
+        adds = [p for p in proposals_of(td) if p["kind"] == "add"]
+        self.assertTrue(any("smoke test" in p.get("content", "") for p in adds))
+
+    def test_enforce_proposal_offered_once_per_rule(self):
+        # minor-3: while a pending/shown enforce proposal exists for a rule,
+        # later Stops must not append a duplicate.
+        td = make_project("- always run the linter before committing\n")
+        run_review(td, session_id="s1")  # imports the native rule
+        storage.update_meta(
+            td, lambda m: m.setdefault("rule_loaded", {}).update({"CLAUDE.md": 3})
+        )
+        run_review(td, session_id="s2")  # offers the enforce proposal
+        run_review(td, session_id="s3")  # must NOT offer a second
+
+        def live_enforces():
+            return [
+                p for p in proposals_of(td)
+                if p.get("kind") == "enforce"
+                and p.get("state") in ("pending", "shown")
+            ]
+
+        self.assertEqual(len(live_enforces()), 1)
 
 
 if __name__ == "__main__":

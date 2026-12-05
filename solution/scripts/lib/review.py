@@ -22,7 +22,7 @@ from .rules import (
     render_index,
     save_rules,
 )
-from .storage import read_meta, write_meta
+from .storage import read_meta
 
 CLAUDE_MD = "CLAUDE.md"
 
@@ -62,6 +62,17 @@ _MAX_SYMBOL_SCAN_FILES = 2000
 _NATIVE_ENFORCE_THRESHOLD = 3
 
 
+def one_line(text):
+    """Collapse every whitespace run (incl. newlines/tabs) to one space, strip.
+
+    Display-faithful — must NOT lowercase (unlike ``rules.normalize_text``):
+    ``proposals.apply_proposal``'s exact per-line compare needs the case
+    intact. Applied to already-redacted text (redaction is idempotent) so the
+    redaction gate still holds on every persisted target_line/content (PR #4).
+    """
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
 def read_claude_md_cached(root, meta):
     """CLAUDE.md text, re-read each review; meta keeps only mtime+size+sha256.
 
@@ -93,13 +104,6 @@ def _failures_path(root):
 
 def decisions_since(root, last_review_ts):
     rows = storage.read_jsonl(_decisions_path(root))
-    if not last_review_ts:
-        return rows
-    return [r for r in rows if (r.get("ts") or "") >= last_review_ts]
-
-
-def failures_since(root, last_review_ts):
-    rows = storage.read_jsonl(_failures_path(root))
     if not last_review_ts:
         return rows
     return [r for r in rows if (r.get("ts") or "") >= last_review_ts]
@@ -162,6 +166,14 @@ def _rule_worthy(row):
 
 def candidate_from_decision(root, row):
     """One raw decision row -> a candidate rule dict, or None."""
+    # PR #2: a candidate=True row is a possible-agreement reply stored only for
+    # provenance (capture_agent_decisions). There is no confirmation flow that
+    # ever flips or re-checks it, so it must never become a rule or proposal.
+    # Confirmation arrives as a fresh candidate=False row (a later MEMORY:
+    # marker or a captured user decision with the same text), which promotes
+    # normally and is deduped by dedup_merge.
+    if row.get("candidate"):
+        return None
     if not _rule_worthy(row):
         return None
     text = row.get("text") or ""
@@ -196,7 +208,7 @@ def candidate_from_decision(root, row):
             forbid_tools = []
     cand = {
         "id": capture.new_id("r"),
-        "text": text,
+        "text": one_line(text),
         "why": row.get("reason_hint") or "",
         "status": "active",
         "kind": "agreement",
@@ -247,11 +259,12 @@ def candidate_from_failures(root, rows):
         # (correctness-2-5 / security-2-5).
         cand = {
             "id": capture.new_id("r"),
-            "text": "Before rerunning the failed %s command `%s`, check the cause: %s" % (
+            "text": one_line("Before rerunning the failed %s command `%s`, "
+                             "check the cause: %s" % (
                 redact(truncate(str(tool), 40)),
                 redact(truncate(cmd, 60)),
                 redact(truncate(err, 200)),
-            ),
+            )),
             "why": "learned from repeated identical failures",
             "status": "active",
             "kind": "learning",
@@ -427,8 +440,8 @@ def dedup_merge(root, working, new_candidates, claude_text, review_count):
                         target=CLAUDE_MD,
                         kind="replace_line",
                         section="outside block",
-                        target_line=redact(raw or conflict.text),
-                        content="- %s\n" % cand_rule.text,
+                        target_line=one_line(redact(raw or conflict.text)),
+                        content="- %s\n" % one_line(cand_rule.text),
                         replace_id=conflict.id,
                         review_count=review_count,
                     )
@@ -439,8 +452,8 @@ def dedup_merge(root, working, new_candidates, claude_text, review_count):
                         target=CLAUDE_MD,
                         kind="replace",
                         section="managed block",
-                        target_line=redact("- %s" % conflict.text),
-                        content="- %s\n" % cand_rule.text,
+                        target_line=one_line(redact("- %s" % conflict.text)),
+                        content="- %s\n" % one_line(cand_rule.text),
                         replace_id=conflict.id,
                         review_count=review_count,
                     )
@@ -458,7 +471,7 @@ def dedup_merge(root, working, new_candidates, claude_text, review_count):
                     target=CLAUDE_MD,
                     kind="add",
                     section="managed block",
-                    content="- %s\n" % cand_rule.text,
+                    content="- %s\n" % one_line(cand_rule.text),
                     review_count=review_count,
                 )
             )
@@ -496,12 +509,22 @@ def enforcement_proposals(root, meta, working, review_count):
     relevant = {"CLAUDE.md", "CLAUDE.local.md"}
     if not any(os.path.basename(p) in relevant for p in hot_paths):
         return []
+    # PR review minor-3: offer an enforce proposal once per rule while one is
+    # pending/shown, mirroring the live_removes dedup in run_review. An expired
+    # (>= 2 sessions) enforce is re-offerable via expire_proposals.
+    live_enforce = {
+        p.get("replace_id")
+        for p in proposals.read_proposals(root)
+        if p.get("kind") == "enforce" and p.get("state") in ("pending", "shown")
+    }
     out = []
     for r in working:
         if r.prompt or "native" not in r.source or r.can_enforce():
             # Task-scoped rules are remind-only by design (UserPromptSubmit has
             # no deny concept; PreToolUse never considers them): never offer
             # enforcement for one (correctness-1-4).
+            continue
+        if r.id in live_enforce:
             continue
         out.append(
             proposals.new_proposal(
@@ -523,7 +546,7 @@ def _retire_proposals(root, changes, working, review_count):
     for rid, status in changes:
         violations.reset_rule(root, rid)
         rule = by_id.get(rid)
-        target_line = ("- %s" % redact(rule.text)) if rule else ""
+        target_line = one_line("- %s" % redact(rule.text)) if rule else ""
         out.append(
             proposals.new_proposal(
                 target=CLAUDE_MD,
@@ -558,6 +581,12 @@ def run_review(root, session_id="", prompt_id="", last_assistant_message="",
         meta = read_meta(root)
         review_count = int(meta.get("review_count") or 0) + 1
         last_review_ts = meta.get("last_review_ts") or ""
+        # Capture the review cutoff BEFORE any raw-log read or capture
+        # (PR review minor-1): a decision appended mid-review by a non-locked
+        # writer (e.g. the UserPromptSubmit append) has ts >= cutoff, so it is
+        # distilled by the NEXT review instead of falling between the read and
+        # an end-of-review stamp and being lost forever.
+        cutoff = now if now is not None else utc_now().timestamp()
         claude_text, cache = read_claude_md_cached(root, meta)
 
         capture_agent_decisions(root, session_id, prompt_id, last_assistant_message)
@@ -568,24 +597,33 @@ def run_review(root, session_id="", prompt_id="", last_assistant_message="",
         for native in import_native_rules(claude_text, working):
             working.append(Rule(**native))
 
-        # Decide + failure captures since the last review -> distilled candidates.
+        # Decide + failure captures -> distilled candidates. Failures are
+        # scanned CUMULATIVELY across the whole (bounded) log, not per
+        # Stop-window: rows are never consumed, so the ≥2 same-signature gate
+        # (candidate_from_failures) can be reached across turns/sessions (PR
+        # #3). session_end caps raw/failures.jsonl, so the scan stays bounded.
         new_candidates = []
         for row in decisions_since(root, last_review_ts):
             cand = candidate_from_decision(root, row)
             if cand:
                 new_candidates.append(cand)
-        new_candidates.extend(candidate_from_failures(root, failures_since(root, last_review_ts)))
+        new_candidates.extend(
+            candidate_from_failures(root, storage.read_jsonl(_failures_path(root)))
+        )
 
         working, proposals_out = dedup_merge(root, working, new_candidates, claude_text, review_count)
 
         # Staleness: retire done/stale rules and propose their removal.
-        changes = staleness.update_statuses(root, working, now=now)
+        changes = staleness.update_statuses(root, working, now=cutoff)
         retire_props = _retire_proposals(root, changes, working, review_count)
         proposals_out.extend(retire_props)
         newly_offered_removes = {p.get("replace_id") for p in retire_props}
 
-        # Enforcement proposals for repeatedly-loaded native rules.
-        proposals_out.extend(enforcement_proposals(root, meta, working, review_count))
+        # Enforcement proposals for repeatedly-loaded native rules. Re-read the
+        # meta under the already-held review_lock so the rule_loaded counters
+        # it gates on are current (a concurrently-bumped counter is not lost;
+        # PR review minor-2).
+        proposals_out.extend(enforcement_proposals(root, read_meta(root), working, review_count))
 
         # Persist the working rule set (new imports/candidates + retirement).
         save_rules(root, working)
@@ -616,7 +654,7 @@ def run_review(root, session_id="", prompt_id="", last_assistant_message="",
                         target=CLAUDE_MD,
                         kind="remove",
                         section="managed block",
-                        target_line=redact("- %s" % r.text),
+                        target_line=one_line(redact("- %s" % r.text)),
                         content="",
                         replace_id=r.id,
                         review_count=review_count,
@@ -628,15 +666,19 @@ def run_review(root, session_id="", prompt_id="", last_assistant_message="",
             pending_proposals.append(p)
         proposals.save_proposals(root, pending_proposals)
 
-        # Curate the index under caps and persist state.
+        # Curate the index under caps and persist state. The final meta write
+        # is a locked merge (update_meta): it sets only this review's fields on
+        # the CURRENT meta, preserving any field a concurrent hook wrote since
+        # the start-of-review snapshot (PR review minor-2).
         memory_md = render_index(working, claude_md_text=claude_text, max_lines=200, max_chars=10000)
         write_memory(root, memory_md)
 
-        now_iso = utc_now().isoformat() if now is None else _ts_iso(now)
-        meta["last_review_ts"] = now_iso
-        meta["review_count"] = review_count
-        meta["claude_md"] = {"mtime": cache[0], "size": cache[1], "sha256": cache[2]}
-        write_meta(root, meta)
+        def _persist_state(meta):
+            meta["last_review_ts"] = _ts_iso(cutoff)
+            meta["review_count"] = review_count
+            meta["claude_md"] = {"mtime": cache[0], "size": cache[1], "sha256": cache[2]}
+
+        storage.update_meta(root, _persist_state)
 
         fresh_pending = [p for p in proposals_out if p.get("state") == "pending"]
         additional = None

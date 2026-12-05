@@ -5,7 +5,9 @@ _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 
 """Step 9 — rule_loaded telemetry: count only matched load reasons."""
 import os
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 from lib import storage
 
@@ -67,6 +69,52 @@ class TestRuleLoaded(unittest.TestCase):
             self.assertNotIn("alice", key)
             self.assertNotIn("/" + os.path.basename(home), key)
             self.assertEqual(key, "notes.md")
+
+    def test_counter_bump_goes_through_update_meta(self):
+        # PR review minor-2: the read-increment-write of meta.rule_loaded must
+        # go through storage.update_meta (the .meta.lock RMW entry point), not
+        # a raw unlocked write_meta.
+        with tempfile.TemporaryDirectory() as td:
+            seen = []
+            real_update = storage.update_meta
+
+            def recording(root, fn):
+                seen.append(fn)
+                return real_update(root, fn)
+
+            with mock.patch.object(storage, "update_meta", side_effect=recording):
+                rule_loaded.handle(
+                    td, {"reason": "path_glob_match", "instruction_path": "CLAUDE.md"}
+                )
+            self.assertEqual(len(seen), 1)  # exactly one locked RMW
+            self.assertEqual(self._counts(td), {"CLAUDE.md": 1})
+            sample = {}
+            seen[0](sample)  # the mutator itself increments the counted key
+            self.assertEqual(sample.get("rule_loaded"), {"CLAUDE.md": 1})
+
+    def test_concurrent_rule_loaded_increments_no_lost_update(self):
+        # minor-2: two threads hammering the counter must not lose updates.
+        # The unlocked read-modify-write could read the same pre-write value
+        # and clobber; update_meta (flock) serializes each bump.
+        with tempfile.TemporaryDirectory() as td:
+            n = 50
+            barrier = threading.Barrier(2)
+
+            def worker():
+                for _ in range(n):
+                    barrier.wait()
+                    rule_loaded.handle(
+                        td,
+                        {"reason": "path_glob_match", "instruction_path": "CLAUDE.md"},
+                    )
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            self.assertEqual(storage.read_meta(td).get("rule_loaded", {}).get("CLAUDE.md"), n * 2)
 
 
 if __name__ == "__main__":

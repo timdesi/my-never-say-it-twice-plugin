@@ -60,3 +60,24 @@ def rel_to_root(root, abs_path):
     if rel == ".." or rel.startswith(".." + os.sep):
         return None
     return rel
+
+
+def confine_to_root(root, abs_path):
+    """Resolve ``abs_path`` to a real path that stays inside ``root``.
+
+    Use the same realpath-ancestor idiom as :func:`safe_subpath`: return the
+    realpath when it equals ``root`` or lies under it, else return the realpath
+    of ``root`` (fail-open: a hostile/out-of-root cwd is ignored, never a deny
+    trigger — PR #5).
+    """
+    rroot = os.path.realpath(root)
+    try:
+        s = str(abs_path)
+    except (TypeError, ValueError):
+        return rroot
+    if not s:
+        return rroot
+    real = os.path.realpath(s)
+    if real == rroot or real.startswith(rroot + os.sep):
+        return real
+    return rroot

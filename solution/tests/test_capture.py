@@ -161,11 +161,22 @@ class TestExtractUntil(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             self.assertIsNone(capture.extract_until("until next friday", root=td))
 
-    def test_merge_event_unmappable_stubs_to_file(self):
+    def test_merge_event_unmappable_target_no_until(self):
+        # PR #1: an unresolvable merge-style target must NOT be fabricated into
+        # a missing file:/symbol: target that is vacuously satisfied (which
+        # retires the rule in the same Stop that created it).
         with tempfile.TemporaryDirectory() as td:
-            self.assertEqual(
-                capture.extract_until("until the api migration is merged", root=td),
-                ("file", "api-migration"),
+            self.assertIsNone(
+                capture.extract_until("until the api migration is merged", root=td)
+            )
+
+    def test_hyphenated_merge_target_no_until(self):
+        # A hyphenated token is not a scannable identifier: capture must not
+        # emit a symbol: target staleness.symbol_mentioned refuses to scan
+        # (one "is this a code identifier" shape with staleness.py).
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(
+                capture.extract_until("until feature-A is merged", root=td)
             )
 
     def test_empty(self):

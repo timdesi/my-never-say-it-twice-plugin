@@ -14,7 +14,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from lib import rules, storage, violations  # noqa: E402
-from lib.paths import project_root  # noqa: E402
+from lib.paths import confine_to_root, project_root  # noqa: E402
 from lib.redact import redact  # noqa: E402
 
 # Path-like tokens in a command: relative or absolute paths (with a separator)
@@ -60,6 +60,21 @@ def _remind(texts):
     }
 
 
+def _mark_reminded(session_id, rule_ids):
+    """Mutator for storage.update_meta: set the once-per-session remind marker.
+
+    The marker write is a locked read-modify-write (PR review minor-2) so a
+    concurrent hook's meta.json fields are never clobbered by a wholesale
+    snapshot write.
+    """
+    def _mutate(meta):
+        shown = meta.setdefault("remind_shown", {}).setdefault(session_id, {})
+        for rid in rule_ids:
+            shown[rid] = True
+
+    return _mutate
+
+
 def handle(root, data):
     """Process one PreToolUse event; return output dict or None (silent)."""
     tool = str(data.get("tool_name") or "")
@@ -79,7 +94,11 @@ def handle(root, data):
     if tool in ("Bash", "PowerShell"):
         command = str(tool_input.get("command") or "")
         path_tokens = _path_tokens(command)
-        cwd = str(tool_input.get("cwd") or root)
+        # Confine a hook-supplied cwd to the project root: a crafted
+        # out-of-root cwd must not push relative path resolution outside the
+        # root (which would silently skip folder-scoped enforcement); a bad
+        # cwd falls back to root, fail-open (PR #5).
+        cwd = confine_to_root(root, str(tool_input.get("cwd") or root) or root)
     else:
         command = ""
         path_tokens = _file_paths(tool_input)
@@ -94,7 +113,7 @@ def handle(root, data):
     meta = storage.read_meta(root)
     remind_shown = meta.setdefault("remind_shown", {}).setdefault(session_id, {})
     remind_texts = []
-    meta_dirty = False
+    reminded_ids = []
 
     for rule in active:
         if rule.paths:
@@ -135,20 +154,19 @@ def handle(root, data):
         if not violates or not rule.can_enforce():
             # Non-violating scoped action: at most one remind per rule/session.
             if not already_reminded:
-                remind_shown[rule.id] = True
-                meta_dirty = True
+                reminded_ids.append(rule.id)
                 remind_texts.append(" ".join(redact(rule.text).split()))
             continue
 
         mode, _count = violations.check(root, rule, True, tool=tool)
         if mode == "block":
-            if meta_dirty:
-                storage.write_meta(root, meta)
+            if reminded_ids:
+                storage.update_meta(root, _mark_reminded(session_id, reminded_ids))
             return _deny(rule)
         remind_texts.append(" ".join(redact(rule.text).split()))
 
-    if meta_dirty:
-        storage.write_meta(root, meta)
+    if reminded_ids:
+        storage.update_meta(root, _mark_reminded(session_id, reminded_ids))
     if remind_texts:
         return _remind(remind_texts)
     return None

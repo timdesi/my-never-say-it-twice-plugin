@@ -113,6 +113,9 @@ python3 -m unittest discover -s solution/tests -p 'test_*.py'   # full unit suit
 ## Known limits
 
 - **PreToolUse per-call cost.** The enforcement hook spawns per intercepted tool call; it reads the rule and violation stores once per invocation and keeps a fast path, but the overhead is small and nonzero.
+- **Uncached `until:`/`refs` symbol scan.** Per-scoped-call `symbol:` presence is re-scanned with a bounded cap (never cached between calls), so a live `until: symbol:` gate pays a bounded walk each scoped call; it is deliberately not cached.
+- **Unmappable `until:` targets leave a rule open.** A merge-style phrase whose target cannot be resolved to a file, symbol or date produces no `until:` clause at all — the phrase stays in the rule text and the rule stays active until edited or removed. The plugin never synthesizes a placeholder target that could be vacuously satisfied and retire the rule the same Stop it was created.
+- **Possible agreements stay unconfirmed until restated.** An ordinary reply that sounds like agreement (contains "always"/"never"/"from now on") is stored for provenance only; it becomes a rule only when it is restated as a durable decision (a `MEMORY:` marker or a captured user decision with the same text).
 - **Stale retirement is Stop-eventual.** A deleted ref stops a rule surfacing at the live tool/prompt surfaces only after the next `Stop` marks it stale; a satisfied `until:` gates live surfaces immediately.
 - **Re-load counting is in-session only.** The `InstructionsLoaded` telemetry counts a rule being loaded repeatedly *within* a session; the normal session-start load is not counted, so enforcement proposals reflect real repeated breaking.
 - **Session-start freshness.** Plugin memory is injected at `SessionStart`; a plugin installed mid-session may not surface its index until the next start or resume.

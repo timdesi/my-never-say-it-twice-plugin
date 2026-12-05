@@ -211,11 +211,23 @@ def is_active_without_until(root, rule):
 
 
 def match_path(root, rule, abs_path):
-    """True when ``abs_path`` falls under one of the rule's ``paths`` globs."""
+    """True when ``abs_path`` falls under one of the rule's ``paths`` globs.
+
+    Both sides are anchored canonically (``realpath``): a project root reached
+    through a symlink alias (macOS ``/tmp`` -> ``/private/tmp``, symlinked
+    project/home dirs, Dropbox/OneDrive) still matches a folder-scoped rule,
+    instead of the canonical candidate failing ``relpath`` against the lexical
+    root and silently skipping enforcement (review M1). The out-of-root guard
+    below compares canonical against canonical, so a candidate that resolves
+    outside the root never matches either.
+    """
     if not rule.paths:
         return False
     try:
-        rel = os.path.relpath(os.path.normpath(os.path.abspath(abs_path)), root)
+        rel = os.path.relpath(
+            os.path.realpath(os.path.abspath(abs_path)),
+            os.path.realpath(root),
+        )
     except ValueError:
         return False
     if rel == ".." or rel.startswith(".." + os.sep):

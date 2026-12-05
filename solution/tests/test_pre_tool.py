@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from lib import rules as rules_mod
+from lib import storage
 
 import pre_tool
 
@@ -117,6 +118,68 @@ class TestPreToolHandle(unittest.TestCase):
         out = pre_tool.handle(self.root, bad)
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_out_of_root_cwd_still_enforces_folder_rule(self):
+        # PR #5: a tool-input cwd pointing outside the root must not silently
+        # stop a folder-scoped rule from matching its relative path tokens
+        # (fall back to root: fail-open, never a new deny vector).
+        write_rules(
+            self.root,
+            [dict(id="r_1", text="never publish", scope="folder",
+                  paths=["scripts/**"], forbid_text=["npm publish"], block_after=3)],
+        )
+        with tempfile.TemporaryDirectory() as other:
+            ev = {"tool_name": "Bash",
+                  "tool_input": {"command": "npm publish scripts/out.js", "cwd": other},
+                  "session_id": "s1"}
+            for _ in range(3):
+                out = pre_tool.handle(self.root, ev)
+                self.assertIsNotNone(out)
+                self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+            out = pre_tool.handle(self.root, ev)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_in_root_tool_input_cwd_same_behavior(self):
+        # Positive control: an in-root cwd gives the same result for a
+        # relative token, so the confinement fallback did not regress it.
+        write_rules(
+            self.root,
+            [dict(id="r_1", text="never publish", scope="folder",
+                  paths=["scripts/**"], forbid_text=["npm publish"], block_after=3)],
+        )
+        ev = {"tool_name": "Bash",
+              "tool_input": {"command": "npm publish scripts/out.js", "cwd": self.root},
+              "session_id": "s1"}
+        for _ in range(3):
+            out = pre_tool.handle(self.root, ev)
+            self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+        out = pre_tool.handle(self.root, ev)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_symlinked_root_alias_still_enforces_folder_rule(self):
+        # M1 (impl review): the #5 cwd confinement resolves to a CANONICAL
+        # realpath, so when the project root is reached through a symlink
+        # alias (macOS /tmp -> /private/tmp, symlinked project/home dirs), a
+        # folder-scoped rule must still match. If match_path compared the
+        # canonical candidate against the LEXICAL alias root, relpath would
+        # start with ".." and the rule would be silently skipped (never deny).
+        write_rules(
+            self.root,
+            [dict(id="r_1", text="never publish", scope="folder",
+                  paths=["scripts/**"], forbid_text=["npm publish"], block_after=3)],
+        )
+        with tempfile.TemporaryDirectory() as holder:
+            alias = os.path.join(holder, "project-alias")
+            os.symlink(self.root, alias)
+            ev = {"tool_name": "Bash",
+                  "tool_input": {"command": "npm publish scripts/out.js", "cwd": alias},
+                  "session_id": "s1"}
+            for _ in range(3):
+                out = pre_tool.handle(alias, ev)
+                self.assertIsNotNone(out)
+                self.assertNotIn("permissionDecision", out["hookSpecificOutput"])
+            out = pre_tool.handle(alias, ev)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
     def test_project_rule_forbid_text_blocks_anywhere(self):
         # The Job-6 walkthrough: a native (project-scoped, no paths) rule with a
         # classifier blocks the violating command project-wide.
@@ -160,6 +223,25 @@ class TestPreToolHandle(unittest.TestCase):
         )
         ev = {"tool_name": "Edit", "tool_input": {"file_path": "a.py"}, "session_id": "s1"}
         self.assertIsNone(pre_tool.handle(self.root, ev))
+
+    def test_remind_marker_preserves_other_meta_fields(self):
+        # minor-2: the remind-shown marker write must be a locked merge
+        # (update_meta), never a wholesale snapshot clobber of meta.json.
+        # Single-threaded (as here) this only smoke-tests the merge; the same
+        # clobber only bites under concurrency, which the threaded
+        # test_concurrent_rule_loaded_increments_no_lost_update pins exactly.
+        write_rules(
+            self.root,
+            [dict(id="r_1", text="api only", scope="folder", paths=["**"],
+                  forbid_tools=["Write"])],
+        )
+        storage.write_meta(self.root, {"rule_loaded": {"CLAUDE.md": 5}})
+        ev = {"tool_name": "Read", "tool_input": {"file_path": "a.py"}, "session_id": "s1"}
+        out = pre_tool.handle(self.root, ev)
+        self.assertIsNotNone(out)
+        meta = storage.read_meta(self.root)
+        self.assertTrue(meta["remind_shown"]["s1"]["r_1"])
+        self.assertEqual(meta["rule_loaded"], {"CLAUDE.md": 5})
 
     def test_until_satisfied_rule_is_skipped_live(self):
         write_rules(

@@ -65,6 +65,19 @@ class TestApplyAddStaysInBlock(unittest.TestCase):
         self.assertIn("- always keep generated files out of git", out)
         self.assertIn("Unmanaged trailing line.", out)
 
+    def test_replace_rstrips_trailing_newline_in_target(self):
+        # PR #4 hardening: a replace target carrying a trailing newline must
+        # still remove the line (currently a silent no-op in the replace
+        # branch, which only the remove/replace_line branches rstrip).
+        p = proposals.new_proposal(
+            target="CLAUDE.md", kind="replace", section="managed block",
+            target_line="- keep generated files out of git\n",
+            content="- always keep generated files out of git\n", review_count=1,
+        )
+        out = proposals.apply_proposal(MD, p)
+        self.assertNotIn("- keep generated files out of git", out)
+        self.assertIn("- always keep generated files out of git", out)
+
 
 class TestReplaceLine(unittest.TestCase):
     def test_replaces_exactly_the_matched_line(self):

@@ -192,13 +192,16 @@ def _resolve_until_x(x, root=None):
                 return ("file", v)
         except ValueError:
             pass
-    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", x) and x.lower() not in _COMMON_WORDS:
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", x) and x.lower() not in _COMMON_WORDS:
         # Only map a token that looks like an actual code identifier
-        # (camelCase / snake_case / numbered, e.g. ``generateTypes``). A plain
-        # lowercase noun like "friday" or "redesign" is a generic word, not a
-        # project symbol; leave it unmapped so the phrase stays in the rule
-        # text and the rule retires via the code-moved path or stays until
-        # edited (correctness-2-8).
+        # (camelCase / snake_case / numbered, e.g. ``generateTypes``). The
+        # shape must match the identifier guard ``staleness.symbol_mentioned``
+        # enforces (no ``-``) so capture never emits a ``symbol:`` target the
+        # scanner refuses to scan (one "is this a code identifier" shape). A
+        # plain lowercase noun like "friday" or "redesign" is a generic word,
+        # not a project symbol; leave it unmapped so the phrase stays in the
+        # rule text and the rule retires via the code-moved path or stays
+        # until edited (correctness-2-8).
         if x != x.lower() or "_" in x or any(c.isdigit() for c in x):
             return ("symbol", x)
     return None
@@ -208,38 +211,27 @@ def extract_until(text, root=None):
     """Map ``until X …`` / ``once X …`` / ``X is merged`` to an until clause.
 
     Returns ``(kind, value)`` for date|file|symbol or None when unmappable so
-    the phrase stays in the rule text (retires via the code-moved path). A
-    merge-style event with an unmappable target is stubbed as a missing file
-    so the rule closes itself via the condition-met path.
+    the phrase stays in the rule text (retires via the code-moved path). An
+    unresolvable merge-style target yields NO until clause: never synthesize a
+    file/symbol target that could be vacuously satisfied (PR #1).
     """
     t = (text or "").strip()
     if not t:
         return None
-    trigger_event = False
     x = None
 
     m2 = _UNTIL_RE.search(t)
     if m2:
         x = m2.group(1).strip()
         x = _ARTICLE_RE.sub("", x).strip()
-        trigger_event = bool(_UNTIL_TAIL_RE.search(x))
         x = _UNTIL_TAIL_RE.sub("", x).strip()
     else:
         m = _IS_MERGED_RE.search(t)
         if m:
             x = _ARTICLE_RE.sub("", m.group(1).strip()).strip()
-            trigger_event = True
     if not x:
         return None
-
-    resolved = _resolve_until_x(x, root=root)
-    if resolved:
-        return resolved
-    if trigger_event:
-        stub = re.sub(r"[^A-Za-z0-9_.-]+", "-", x).strip("-").lower()
-        if stub:
-            return ("file", stub)
-    return None
+    return _resolve_until_x(x, root=root)
 
 
 def _decisions_path(root):
