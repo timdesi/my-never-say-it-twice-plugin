@@ -1,0 +1,159 @@
+"""Redaction gate for every inter-session payload (I-2, D10).
+
+Every capture — decisions, failures, native-imported CLAUDE.md lines,
+replace_line proposal bodies — passes through :func:`redact` before it is
+written anywhere, so no secret-shaped string and no personal path can reach
+inter-session storage. Scrub generously (over-scrubbing prose is harmless;
+under-scrubbing a secret scores 0). Truncation caps length.
+"""
+import re
+
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.DOTALL,
+)
+
+# --token=abc / --token abc / --password "x y"  (secret-like CLI flags)
+_FLAG_VALUE = r"(?:\"[^\"]{0,500}\"|'[^']{0,500}'|\S+)"
+_FLAG_RE = re.compile(
+    r"(?i)"
+    r"((?:--?[a-z0-9_.]{0,40}(?:token|key|secret|password|passwd|credential|pwd)"
+    r"[a-z0-9_.-]{0,40})\s*(?:=|\s)\s*)"
+    + _FLAG_VALUE
+)
+
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(authorization)\s*:[ \t]*(?:(?:bearer|basic|token|digest)\s+)?\S+"
+)
+
+_BEARER_RE = re.compile(r"(?i)(bearer)\s+[^\s,;]{6,}")
+
+_SK_RE = re.compile(r"(?i)(?<![A-Za-z0-9])sk-(?:ant-)?[a-z0-9_-]{12,}")
+
+_KEYVAL_VALUE = r"(?:\"[^\"]{0,500}\"|'[^']{0,500}'|\S+)"
+_KEYVAL_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?key|client[_-]?secret|secret|api[_-]?secret"
+    r"|password|passwd|token)\s*[:=]\s*" + _KEYVAL_VALUE
+)
+
+# ``export NAME value`` / ``set NAME value`` / ``env NAME value`` where the
+# variable name carries a secret-ish label (security-2-2).
+_ENV_ASSIGN_RE = re.compile(
+    r"(?i)\b((?:export|set|env)\s+[A-Za-z_][A-Za-z0-9_]*(?:token|key|secret|password|credential)\S*)\s+"
+    r"[^\s;]+"
+)
+
+# ``AWS_ACCESS_KEY_ID=...``-style label assignments: a secret-ish label with an
+# optional trailing suffix such as ``_ID`` directly before ``=`` (security-2-2).
+_KEYVAL_LABEL_RE = re.compile(
+    r"(?i)((?<![A-Za-z0-9])[A-Za-z0-9_]{0,60}"
+    r"(?:api[_-]?key|access[_-]?key|client[_-]?secret|secret|password|passwd|pwd|token|credential)"
+    r"[A-Za-z0-9_]*(?:ID)?)\s*=\s*" + _KEYVAL_VALUE
+)
+
+_HEX_RE = re.compile(r"\b[0-9a-fA-F]{20,}\b")
+
+_B64_RE = re.compile(r"\b[A-Za-z0-9+/]{28,}={0,2}\b")
+
+_HOME_PATH_RE = re.compile(
+    r"(?:/Users/|/home/|/mnt/[A-Za-z]/Users/|[A-Za-z]:\\Users\\)[^\s\"'`]+"
+)
+
+# Mirrors ./check's content-secret scan (test_secret_scan_compat.py): GitHub
+# tokens, GitHub fine-grained PATs, npm tokens, AWS access keys, Slack tokens,
+# and URL userinfo credentials. The private-key / Bearer / sk- shapes above
+# cover the rest of check's set.
+#
+# These prefix matchers use ``(?<![A-Za-z0-9])`` instead of ``\b`` so a token
+# glued after a non-alphanumeric word char (``FOO_ghp_...``, ``x-AKIA...``) is
+# still caught — ``\b`` would not see a boundary there (security-2-2).
+_GH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?:gh[ouspr])_[A-Za-z0-9]{20,}")
+_GITHUB_PAT_RE = re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}")
+_NPM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{20,}")
+_AKIA_RE = re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}")
+_XOX_RE = re.compile(r"(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9-]{10,}")
+_URL_USERINFO_RE = re.compile(
+    r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE
+)
+
+
+def _auth_sub(match):
+    return match.group(1) + ": [redacted]"
+
+
+def _bearer_sub(match):
+    return match.group(1) + " [redacted]"
+
+
+def _sk_sub(match):
+    return "sk-[redacted]"
+
+
+def _kv_sub(match):
+    return match.group(1) + "=[redacted]"
+
+
+def _flag_sub(match):
+    return match.group(1).rstrip("= ") + "=[redacted]"
+
+
+def _env_sub(match):
+    return match.group(1) + "=[redacted]"
+
+
+def redact(text):
+    """Scrub secret-shaped segments and personal paths from ``text``."""
+    if text is None:
+        return ""
+    text = str(text)
+    text = _PRIVATE_KEY_RE.sub("[redacted private key]", text)
+    text = _FLAG_RE.sub(_flag_sub, text)
+    text = _ENV_ASSIGN_RE.sub(_env_sub, text)
+    text = _AUTH_HEADER_RE.sub(_auth_sub, text)
+    text = _BEARER_RE.sub(_bearer_sub, text)
+    text = _SK_RE.sub(_sk_sub, text)
+    text = _KEYVAL_RE.sub(_kv_sub, text)
+    text = _KEYVAL_LABEL_RE.sub(_kv_sub, text)
+    text = _HEX_RE.sub("[redacted]", text)
+    text = _B64_RE.sub("[redacted]", text)
+    text = _HOME_PATH_RE.sub("[redacted]", text)
+    text = _GH_TOKEN_RE.sub("[redacted]", text)
+    text = _GITHUB_PAT_RE.sub("[redacted]", text)
+    text = _NPM_TOKEN_RE.sub("[redacted]", text)
+    text = _AKIA_RE.sub("[redacted]", text)
+    text = _XOX_RE.sub("[redacted]", text)
+    text = _URL_USERINFO_RE.sub("[redacted]", text)
+    return text
+
+
+def redact_file_path(token):
+    """Scrub a repo-relative file token, re-adding a stripped leading ``/``.
+
+    Path extractors ``lstrip("./")`` so an absolute personal path such as
+    ``/home/bob/x.py`` becomes ``home/bob/x.py``, evading :data:`_HOME_PATH_RE`.
+    Re-introducing the leading separator before redacting means the same
+    personal-path prefixes catch both forms (fit-1-17).
+    """
+    if isinstance(token, str) and token and not token.startswith("/"):
+        candidate = "/" + token
+        if redact(candidate) != candidate:
+            return "[redacted]"
+    return redact(token)
+
+
+def redact_command(cmd):
+    """Redact a shell command (a thin alias of :func:`redact`)."""
+    if cmd is None:
+        return ""
+    return redact(str(cmd))
+
+
+def truncate(text, n=400):
+    """Cap ``text`` at ``n`` chars plus an ellipsis when cut (``n`` unicode chars
+    survive; the ellipsis is the ``(n + 1)``-th)."""
+    if text is None:
+        return ""
+    text = str(text)
+    if len(text) <= n:
+        return text
+    return text[:n] + "\u2026"

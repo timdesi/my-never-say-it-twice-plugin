@@ -1,11 +1,11 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": { "name": "timdesi" },
   "plugins": [
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Durable project memory for Claude Code: remembers what you agreed and why, retires rules when they stop being true, applies each rule only where it belongs, learns from failures, keeps instructions clean, and blocks a rule that keeps being broken."
     }
   ]
 }
